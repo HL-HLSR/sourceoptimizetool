@@ -25,7 +25,17 @@ public:
             native_=native_tick;host_=last_host_=host_tick;start_=start_tick;ready_=true;
             return native_tick;
         }
-        if(start_tick!=start_||host_tick<last_host_) { failed_=true;return native_tick; }
+        if(host_tick<last_host_) { failed_=true;return native_tick; }
+        if(start_tick!=start_) {
+            // The engine can move its recording start again just after the
+            // anchor while its own clock still reads the anchor value. That is
+            // the same recording; a new record command calls Arm() anyway.
+            if(native_tick!=native_) { failed_=true;return native_tick; }
+            start_=start_tick;
+            // Nothing stamped past the anchor yet: follow the engine exactly.
+            // Otherwise keep the host anchor, so stamps never go backward.
+            if(last_host_==host_) { host_=last_host_=host_tick;return native_tick; }
+        }
         const int64_t projected=int64_t(native_)+int64_t(host_tick)-host_;
         if(projected<0||projected>INT_MAX) { failed_=true;return native_tick; }
         last_host_=host_tick;

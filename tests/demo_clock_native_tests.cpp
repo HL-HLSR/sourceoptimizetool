@@ -115,6 +115,39 @@ int main(int argc,char** argv) {
         *reinterpret_cast<int*>(engine+0x6125f8)=1399;CHECK(observed(recorder)==0);
         CHECK(sgt::demo_clock::ReadError()!=NULL);
         sgt::demo_clock::Disarm();
+        // The player's failing sequence through the real getter: the engine
+        // moves its start tick one host tick after the anchor, its clock still
+        // reads 0. Same recording: no error, the epoch stays owned.
+        int* client_tick=reinterpret_cast<int*>(engine+0x4528bc);
+        int* start_tick=reinterpret_cast<int*>(engine+0x3b5630);
+        int* host_tick=reinterpret_cast<int*>(engine+0x6125f8);
+        *client_tick=6389;*start_tick=6389;*host_tick=505365;
+        CHECK(sgt::demo_clock::Arm()==1);CHECK(observed(recorder)==0);
+        *client_tick=6390;*start_tick=6390;*host_tick=505366;CHECK(observed(recorder)==0);
+        CHECK(sgt::demo_clock::ReadError()==NULL);
+        *client_tick=6391;*host_tick=505367;CHECK(observed(recorder)==1);
+        // Console-only client extrapolation and rewind after the moved anchor.
+        *client_tick=6900;*host_tick=505400;CHECK(observed(recorder)==34);
+        *client_tick=6392;*host_tick=505401;CHECK(observed(recorder)==35);
+        CHECK(sgt::demo_clock::ReadError()==NULL);
+        // Stamped past the anchor, then a start change with native at the anchor
+        // value: projection continues, nothing goes backward, no error.
+        *client_tick=6500;*start_tick=6500;*host_tick=505402;CHECK(observed(recorder)==36);
+        CHECK(sgt::demo_clock::ReadError()==NULL);
+        // A start change with native away from the anchor value: refused, native
+        // results from here on, and the error names the values.
+        *client_tick=6503;*start_tick=6501;*host_tick=505403;CHECK(observed(recorder)==2);
+        const char* epoch_error=sgt::demo_clock::ReadError();CHECK(epoch_error!=NULL);
+        CHECK(epoch_error&&strstr(epoch_error,"epoch invalid")&&strstr(epoch_error,"2/505403/6501"));
+        *host_tick=505404;CHECK(observed(recorder)==2);
+        CHECK(sgt::demo_clock::ReadError()==NULL);
+        // A new record operation owns a fresh epoch again.
+        *client_tick=6600;*start_tick=6600;*host_tick=505500;
+        CHECK(sgt::demo_clock::Arm()==1);CHECK(observed(recorder)==0);
+        *client_tick=6601;*start_tick=6601;*host_tick=505501;CHECK(observed(recorder)==0);
+        *client_tick=6602;*host_tick=505502;CHECK(observed(recorder)==1);
+        CHECK(sgt::demo_clock::ReadError()==NULL);
+        sgt::demo_clock::Disarm();
 #endif
     }
     printf("native demo recording clock: %d checks, %d failures\n",checks,failures);
