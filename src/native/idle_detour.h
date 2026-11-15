@@ -1,0 +1,88 @@
+#ifndef SGT_NATIVE_IDLE_DETOUR_H
+#define SGT_NATIVE_IDLE_DETOUR_H
+#include <windows.h>
+#include <tlhelp32.h>
+#include <stdint.h>
+#include <string.h>
+namespace sgt { namespace native {
+// Only the fresh-menu bootstrap may use this bounded profile technique. The
+// owner has established !connected, !in-game and no world. Two thread snapshots
+// reject newly visible workers; this is not a general hotpatch transaction.
+class IdleThreadFreeze {
+public:
+    IdleThreadFreeze(const void* target,unsigned length):count_(0),okay_(false) {
+        HANDLE snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0);
+        if (snapshot==INVALID_HANDLE_VALUE) return;
+        THREADENTRY32 t={};t.dwSize=sizeof(t);
+        bool ok=Thread32First(snapshot,&t)!=FALSE;
+        if(ok)do {
+            if(t.th32OwnerProcessID!=GetCurrentProcessId()||t.th32ThreadID==GetCurrentThreadId())continue;
+            if(count_==256){ok=false;break;}
+            HANDLE thread=OpenThread(THREAD_SUSPEND_RESUME|THREAD_GET_CONTEXT|THREAD_QUERY_INFORMATION,FALSE,t.th32ThreadID);
+            if(!thread){ok=false;break;}
+            if(SuspendThread(thread)==DWORD(-1)){CloseHandle(thread);ok=false;break;}
+            handles_[count_]=thread;ids_[count_++]=t.th32ThreadID;
+            CONTEXT c={};c.ContextFlags=CONTEXT_CONTROL;
+            const uintptr_t at=reinterpret_cast<uintptr_t>(target);
+            if(!GetThreadContext(thread,&c)||(c.Eip>=at&&c.Eip-at<length)){ok=false;break;}
+        }while(Thread32Next(snapshot,&t));
+        if(ok&&GetLastError()!=ERROR_NO_MORE_FILES)ok=false;
+        CloseHandle(snapshot);if(!ok)return;
+        snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0);if(snapshot==INVALID_HANDLE_VALUE)return;
+        memset(&t,0,sizeof(t));t.dwSize=sizeof(t);ok=Thread32First(snapshot,&t)!=FALSE;
+        if(ok)do {
+            if(t.th32OwnerProcessID!=GetCurrentProcessId()||t.th32ThreadID==GetCurrentThreadId())continue;
+            unsigned i=0;while(i<count_&&ids_[i]!=t.th32ThreadID)++i;
+            if(i==count_){ok=false;break;}
+        }while(Thread32Next(snapshot,&t));
+        if(ok&&GetLastError()!=ERROR_NO_MORE_FILES)ok=false;
+        CloseHandle(snapshot);okay_=ok;
+    }
+    ~IdleThreadFreeze(){while(count_){--count_;ResumeThread(handles_[count_]);CloseHandle(handles_[count_]);}}
+    bool okay()const{return okay_;}
+private:
+    HANDLE handles_[256];DWORD ids_[256];unsigned count_;bool okay_;
+    IdleThreadFreeze(const IdleThreadFreeze&);IdleThreadFreeze&operator=(const IdleThreadFreeze&);
+};
+class IdleDetour {
+public:
+    IdleDetour():target_(NULL),trampoline_(NULL),length_(0),installed_(false){}
+    // Both supported prologues are position independent apart from their
+    // absolute data operand, already relocated in the captured expected bytes.
+    bool Prepare(void*target,void*replacement,const unsigned char*expected,unsigned length) {
+        if(target_||!target||!replacement||!expected||(length!=8&&length!=9))return false;
+        const unsigned char p8[]={0x55,0x8b,0xec,0xa1};
+        const unsigned char p9[]={0x55,0x8b,0xec,0x8b,0x0d};
+        if((length==8&&memcmp(expected,p8,4))||(length==9&&memcmp(expected,p9,5)))return false;
+        if(memcmp(target,expected,length))return false;
+        trampoline_=static_cast<unsigned char*>(VirtualAlloc(NULL,4096,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE));
+        if(!trampoline_)return false;
+        memcpy(trampoline_,expected,length);trampoline_[length]=0xe9;
+        const uint32_t back=uint32_t(reinterpret_cast<uintptr_t>(target)+length-reinterpret_cast<uintptr_t>(trampoline_+length+5));
+        memcpy(trampoline_+length+1,&back,4);DWORD old=0;
+        if(!VirtualProtect(trampoline_,length+5,PAGE_EXECUTE_READ,&old)||!FlushInstructionCache(GetCurrentProcess(),trampoline_,length+5))return false;
+        target_=static_cast<unsigned char*>(target);length_=length;
+        memcpy(original_,expected,length);memset(patched_,0x90,length);patched_[0]=0xe9;
+        const uint32_t jump=uint32_t(reinterpret_cast<uintptr_t>(replacement)-reinterpret_cast<uintptr_t>(target)-5);
+        memcpy(patched_+1,&jump,4);return true;
+    }
+    // No allocations, filesystem or SDK calls here. Caller freezes workers.
+    bool InstallFrozen() {
+        if(!target_||installed_||memcmp(target_,original_,length_))return false;
+        DWORD old=0,ignored=0;if(!VirtualProtect(target_,length_,PAGE_EXECUTE_READWRITE,&old))return false;
+        memcpy(target_,patched_,length_);installed_=true;
+        const BOOL flushed=FlushInstructionCache(GetCurrentProcess(),target_,length_);
+        return VirtualProtect(target_,length_,old,&ignored)&&flushed;
+    }
+    void*Original()const{return trampoline_;}
+    const unsigned char*original()const{return original_;}
+    const unsigned char*patched()const{return patched_;}
+    unsigned length()const{return length_;}
+    bool Installed()const{return installed_;}
+private:
+    unsigned char*target_,*trampoline_;unsigned length_;bool installed_;
+    unsigned char original_[9],patched_[9];
+    IdleDetour(const IdleDetour&);IdleDetour&operator=(const IdleDetour&);
+};
+}}
+#endif

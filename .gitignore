@@ -1,0 +1,9 @@
+out/
+out-*/
+/tests/autoload/build/
+__pycache__/
+*.exe
+*.dll
+*.pdb
+*.obj
+*.dmp
