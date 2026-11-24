@@ -2,4 +2,3 @@ LIBRARY sourceoptimizetool
 EXPORTS
     CreateInterface
     SGT_GetAPI
-    SGT_GetDemoApi

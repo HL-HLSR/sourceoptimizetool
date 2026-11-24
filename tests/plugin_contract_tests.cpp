@@ -7,7 +7,6 @@
 #include "icvar.h"
 #include "tier1/convar.h"
 #include "../include/sgt_api.h"
-#include "../include/gh_demo_bridge.h"
 #include <map>
 #include <string>
 #include <vector>
@@ -92,15 +91,6 @@ static SGT_HostBridge bridge={sizeof(bridge),SGT_API_VERSION,Attach,Detach};
 static void* EngineFactory(const char* name,int*) { return !strcmp(name,CVAR_INTERFACE_VERSION) ? &registry : NULL; }
 static void* GameFactory(const char* name,int*) { return !strcmp(name,SGT_HOST_BRIDGE_INTERFACE) ? &bridge : NULL; }
 static DWORD WINAPI OffThread(void* p) { return static_cast<DWORD>(static_cast<const SGT_API*>(p)->Refresh()); }
-static uint32_t SGT_CALL DemoMain(void*) { return 1; }
-static double SGT_CALL DemoNow(void*) { return 1.0; }
-static int32_t SGT_CALL DemoSnapshot(void*,SGT_DemoSnapshot* s) { memset(s,0,sizeof(*s)); s->size=sizeof(*s); s->clock_valid=1; return 0; }
-static int32_t SGT_CALL DemoExists(void*,const char*) { return 0; }
-static int32_t SGT_CALL DemoDispatch(void*,uint32_t,const char*) { return SGT_DEMO_UNAVAILABLE; }
-static void SGT_CALL DemoQueue(void*,const char*) {}
-static int32_t SGT_CALL DemoCvar(void*,const char*,char*,uint32_t) { return 0; }
-static void SGT_CALL DemoRandom(void*,unsigned char* p,uint32_t n) { memset(p,0,n); }
-static void SGT_CALL DemoDetached(void* p) { ++*static_cast<unsigned*>(p); }
 int main(int argc,char** argv) {
     if (argc<3) { printf("usage: plugin_contract_tests <dll> <success|owners|proxy|collision>\n"); return 2; }
     ConVar load("_gh_optimize_load_request","1",FCVAR_ARCHIVE,"",Changed),materials("gh_fast_load_materials","1",FCVAR_ARCHIVE,"",Changed),
@@ -116,11 +106,11 @@ int main(int argc,char** argv) {
     HMODULE dll=LoadLibraryA(argv[1]); CHECK(dll!=NULL); if (!dll) { printf("LoadLibrary error=%lu\n",GetLastError()); return 1; }
     CreateInterfaceFn factory=reinterpret_cast<CreateInterfaceFn>(GetProcAddress(dll,"CreateInterface"));
     SGT_GetAPIFn get=reinterpret_cast<SGT_GetAPIFn>(GetProcAddress(dll,"SGT_GetAPI")); CHECK(factory && get);
+    CHECK(GetProcAddress(dll,"SGT_GetDemoApi")==NULL); // the demo recorder lives in client.dll now
     int code=0; CHECK(factory("unsupported",&code)==NULL && code==IFACE_FAILED); CHECK(get(99)==NULL);
     const SGT_API* api=get(SGT_API_VERSION); CHECK(api && api->size==sizeof(*api)); CHECK(api->GetOwnerThreadId()==0);
     IServerPluginCallbacks* plugin=static_cast<IServerPluginCallbacks*>(factory(INTERFACEVERSION_ISERVERPLUGINCALLBACKS,&code)); CHECK(plugin && code==IFACE_OK);
-    const bool busy=!strcmp(argv[2],"busy");
-    const bool success=!strcmp(argv[2],"success") || busy; CHECK(plugin->Load(EngineFactory,GameFactory)==success);
+    const bool success=!strcmp(argv[2],"success"); CHECK(plugin->Load(EngineFactory,GameFactory)==success);
     if (success) {
         CHECK(registry.FindCommandBase("gh_optimize_status")==NULL);
         CHECK(registry.FindCommandBase("gh_optimize_load_status")==NULL);
@@ -189,25 +179,6 @@ int main(int argc,char** argv) {
         registry.FindVar("gh_optimize_profile")->SetValue(1);
         CHECK(profile.GetInt()==1); CHECK(api->GetFeature(SGT_SETTING_PROFILE,&s)==SGT_OK); CHECK(s.flags & SGT_FEATURE_APPLIED);
         plugin->UnPause(); CHECK(profile.GetInt()==1);
-        if (busy) {
-            SGT_GetDemoApiFn get_demo=reinterpret_cast<SGT_GetDemoApiFn>(GetProcAddress(dll,"SGT_GetDemoApi"));
-            SGT_DemoAPI demo; memset(&demo,0,sizeof(demo)); CHECK(get_demo && get_demo(1,sizeof(demo),&demo)==SGT_DEMO_OK);
-            unsigned demo_detached=0; SGT_DemoHost host; memset(&host,0,sizeof(host));
-            host.size=sizeof(host); host.version=1; host.pointer_bytes=sizeof(void*); host.user=&demo_detached;
-            host.IsMain=DemoMain; host.Now=DemoNow; host.Snapshot=DemoSnapshot; host.FileExists=DemoExists; host.Dispatch=DemoDispatch;
-            host.QueueRecorded=DemoQueue; host.ReadCvar=DemoCvar; host.RandomBytes=DemoRandom; host.Detached=DemoDetached;
-            void* recorder=NULL; CHECK(demo.Attach(&host,&recorder)==SGT_DEMO_OK); CHECK(demo.Begin(recorder,"lease_test")==SGT_DEMO_OK);
-            /* A host cannot preserve its callbacks/proxies after returning
-             * from shutdown just because a separate demo lease is BUSY. */
-            CHECK(api->UnregisterHost(SGT_HOST_SERVER,NULL)==SGT_OK);
-            CHECK(detached==2); CHECK(registry.observers.empty());
-            const unsigned callbacks_after_detach=states;
-            CHECK(api->Refresh()==SGT_ERROR_STATE);
-            plugin->LevelShutdown(); CHECK(states==callbacks_after_detach);
-            if (demo.ShutdownHost) demo.ShutdownHost(recorder);
-            else { demo.End(recorder,1); demo.ReportFinished(recorder); demo.Detach(recorder); }
-            CHECK(demo_detached==1);
-        }
         plugin->Unload(); CHECK(detached==2); CHECK(registry.observers.empty());
         CHECK(profile.GetInt()==1); // Measurement request survives addon unload.
         if (event) { CHECK(WaitForSingleObject(event,0)==WAIT_TIMEOUT); CloseHandle(event); }

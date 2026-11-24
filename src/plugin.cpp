@@ -15,7 +15,6 @@
 #include "shader_reset/shader_reset.h"
 #include "hitch_adapter.h"
 #include "game/server/iplayerinfo.h"
-#include "../include/gh_demo_bridge.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -133,7 +132,6 @@ public:
         if (h->callbacks.size<sizeof(h->callbacks) || h->callbacks.version!=SGT_API_VERSION) return SGT_ERROR_VERSION;
         if (h->proxy_count>SGT_SETTING_COUNT || (h->proxy_count && !h->proxies)) return SGT_ERROR_ARGUMENT;
         if ((h->capabilities & (SGT_CAP_PROFILE_ADAPTER|SGT_CAP_RESTORE_MEMORY_ADAPTER)) && !h->callbacks.OnFeatureRequest) return SGT_ERROR_ARGUMENT;
-        if ((h->capabilities & SGT_CAP_DEMO_ADAPTER) && (!h->callbacks.OnDemoEvent || !h->demo_recorder)) return SGT_ERROR_ARGUMENT;
         Host candidate; candidate.reg=*h; candidate.reg.proxies=NULL; candidate.reg.proxy_count=0;
         for (unsigned p=0;p<h->proxy_count;++p) {
             const SGT_LegacyProxy& proxy=h->proxies[p];
@@ -157,7 +155,7 @@ public:
             /* A cooperative module detaches before invalidating interfaces.
              * Clean up while its callbacks/proxies still exist. Other hosts
              * become fallback-safe; this process cannot silently reinitialize. */
-            Stop(false,NULL,true);
+            Stop(false);
             return ready ? SGT_ERROR_STATE : SGT_OK;
         }
         ForgetHost(n); return SGT_OK;
@@ -255,36 +253,15 @@ public:
             const bool wanted=(canonical_override || importLoad) ? canonicals[i]->GetBool() : old ? old->GetBool() : canonicals[i]->GetBool();
             config.Initialize(i,raw.c_str(),wanted,*this);
         }
-        if (SGT_DemoSetProviderReady(1)!=SGT_DEMO_OK) return Fail("demo provider could not become ready",api);
         loading=false; Refresh();
         if (ready_event) SetEvent(ready_event);
         Print("READY ABI=1 roles=client,server; owner thread initialized by plugin_load"); return true;
     }
     bool Fail(const char* why,const SGT_API* api) { BootstrapTrace(why); Print(why); Stop(true,api); return false; }
-    void Stop(bool failed,const SGT_API* api=NULL,bool host_revocation=false) {
+    void Stop(bool failed,const SGT_API* api=NULL) {
         if (!Owner() || stopping) return; stopping=true;
-        // A busy recorder can postpone teardown below. Its pending engine
-        // calls must already use stock cleanup, with no borrowed host access.
         sgt::memory_gate::SetEnabled(false);
         if (ready_event) { ResetEvent(ready_event); CloseHandle(ready_event); ready_event=NULL; }
-        const int demo_result=SGT_DemoShutdownProvider();
-        if (demo_result!=SGT_DEMO_OK) {
-            /* IServerPluginCallbacks::Unload is void, so engine unload cannot
-             * be vetoed. Keep callback code resident while the one existing
-             * client pump finishes; no new recorder attachment/session starts. */
-            HMODULE resident=NULL;
-            const BOOL pinned=GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
-                reinterpret_cast<LPCSTR>(&CanonicalChanged),&resident);
-            if (!host_revocation) {
-                Print(pinned ? "demo busy: cleanup refused; DLL pinned until process restart" : "demo busy: cleanup refused; retain DLL reference and restart process");
-                stopping=false; Refresh(); return;
-            }
-            /* Host shutdown cannot be vetoed by a separate demo lease. Revoke
-             * every generic host pointer synchronously while it is valid.
-             * The pinned demo service retains ONLY its separate client lease;
-             * the client's typed ShutdownHost ends that lease before unload. */
-            Print(pinned ? "demo busy: recorder lease pinned; revoking generic host references" : "demo busy: revoking generic host references; retain DLL reference until restart");
-        }
         sgt::trace_adapter::Shutdown();
         if (bridge.DetachProvider) bridge.DetachProvider(api ? api : Api());
         sgt::native::Stop();
@@ -507,10 +484,6 @@ public:
         if (event->role==SGT_HOST_CLIENT && event->phase==SGT_PHASE_LEVEL_SHUTDOWN) sgt::shader_reset::LevelShutdown();
         if (event->phase==SGT_PHASE_SOUNDSCAPE_FLUSH) { soundscapes.Forget(event->role); hosts[n].soundscape_applied=false; }
         if (event->phase==SGT_PHASE_LEVEL_SHUTDOWN) hosts[n].soundscape_applied=false;
-        if (event->phase==SGT_PHASE_RECORD_START || event->phase==SGT_PHASE_RECORD_STOP || event->phase==SGT_PHASE_SEGMENT_BEGIN) {
-            Host& h=hosts[n]; if (!(h.reg.capabilities & SGT_CAP_DEMO_ADAPTER) || !h.reg.callbacks.OnDemoEvent || !h.reg.demo_recorder) { Refresh(); return SGT_ERROR_UNAVAILABLE; }
-            Refresh(); return h.reg.callbacks.OnDemoEvent(h.reg.user,event,h.reg.demo_recorder);
-        }
         return Refresh();
     }
     int Keep(unsigned role,const SGT_SoundscapeKey* key) {
@@ -651,7 +624,7 @@ public:
 static Plugin plugin;
 // Source's failed-plugin cleanup still invokes Unload. A later factory query
 // must receive a separate refusal object, so that cleanup cannot stop the live
-// singleton owner. No second registration, recorder or native hooks are made.
+// singleton owner. No second registration or native hooks are made.
 class RejectedPlugin : public Plugin {
 public:
     bool Load(CreateInterfaceFn,CreateInterfaceFn) { Msg("sourceoptimizetool: duplicate plugin load refused; existing owner retained\n"); return false; }
