@@ -132,7 +132,7 @@ static void PrintPath(const wchar_t* path) {
 }
 static void SnapshotMetadata(char* out,size_t capacity,unsigned level,unsigned milliseconds) {
 #ifdef _WIN32
-    size_t used=static_cast<size_t>(_snprintf_s(out,capacity,_TRUNCATE,
+    int n0=_snprintf_s(out,capacity,_TRUNCATE,
 #else
     int n0=snprintf(out,capacity,
 #endif
@@ -140,7 +140,9 @@ static void SnapshotMetadata(char* out,size_t capacity,unsigned level,unsigned m
         "coverage=SDK_source_scopes+qualified_existing_native_hooks+filesystem_open_events\n"
         "limits=no_GPU_or_disk_read_duration_measurement;opens_are_correlation;unobserved_time_is_unattributed\n",
         client?client->GetEngineBuildNumber():0,level,milliseconds);
-#ifndef _WIN32
+#ifdef _WIN32
+    size_t used=static_cast<size_t>(n0);	// -1 on truncation turns huge and returns below, as before the Linux port
+#else
     size_t used=(n0>0)?static_cast<size_t>(n0):0;
 #endif
     if (used>=capacity) return;
