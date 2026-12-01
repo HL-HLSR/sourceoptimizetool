@@ -87,6 +87,7 @@ g++ "${COMMON_CXXFLAGS[@]}" -shared -fvisibility=hidden \
     -L"$SGT_ENGINE_BIN" -Wl,--as-needed -ltier0 -lvstdlib -lpthread -ldl -lm \
     -Wl,--version-script="$SCRIPT_DIR/sourceoptimizetool.map" \
     -Wl,--no-undefined \
+    -Wl,-z,relro,-z,now \
     -Wl,-rpath,'$ORIGIN:$ORIGIN/../../bin' \
     -o out/sourceoptimizetool.so
 

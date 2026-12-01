@@ -207,10 +207,12 @@ struct CachedElfBaseline {
     ino_t ino;
     off_t size;
     struct timespec mtim;
+    struct timespec ctim;
     Elf32_Ehdr ehdr;
     std::vector<CachedExecSection> sections;
     CachedElfBaseline() : valid(false), module(NULL), dev(0), ino(0), size(0) {
         memset(&mtim, 0, sizeof(mtim));
+        memset(&ctim, 0, sizeof(ctim));
         memset(&ehdr, 0, sizeof(ehdr));
     }
 };
@@ -271,6 +273,17 @@ static bool BuildElfBaseline(void* module, const char* path, const struct stat& 
 
         for (size_t r = 0; r < relSections.size(); ++r) {
             const Elf32_Shdr* rsec = relSections[r];
+            const Elf32_Sym* syms = NULL;
+            size_t symCount = 0;
+            if (rsec->sh_link < eh->e_shnum) {
+                const Elf32_Shdr& symSec = shdrs[rsec->sh_link];
+                if ((symSec.sh_type == SHT_DYNSYM || symSec.sh_type == SHT_SYMTAB) &&
+                    symSec.sh_entsize == sizeof(Elf32_Sym) &&
+                    Bounds(symSec.sh_offset, symSec.sh_size, file.size())) {
+                    syms = reinterpret_cast<const Elf32_Sym*>(&file[symSec.sh_offset]);
+                    symCount = symSec.sh_size / sizeof(Elf32_Sym);
+                }
+            }
             const size_t count = rsec->sh_size / sizeof(Elf32_Rel);
             const Elf32_Rel* rels = reinterpret_cast<const Elf32_Rel*>(&file[rsec->sh_offset]);
             for (size_t k = 0; k < count; ++k) {
@@ -283,7 +296,24 @@ static bool BuildElfBaseline(void* module, const char* path, const struct stat& 
                     uint32_t val; memcpy(&val, &cs.expected[pos], 4);
                     val += base; memcpy(&cs.expected[pos], &val, 4);
                 } else if (type == R_386_PC32 || type == R_386_32) {
-                    cs.skipMask[pos] = cs.skipMask[pos + 1] = cs.skipMask[pos + 2] = cs.skipMask[pos + 3] = 1;
+                    const uint32_t symIdx = ELF32_R_SYM(rels[k].r_info);
+                    bool resolved = false;
+                    if (syms && symIdx < symCount) {
+                        const Elf32_Sym& sym = syms[symIdx];
+                        const unsigned bind = ELF32_ST_BIND(sym.st_info);
+                        const unsigned vis = ELF32_ST_VISIBILITY(sym.st_other);
+                        if (sym.st_shndx != SHN_UNDEF && sym.st_shndx < SHN_LORESERVE &&
+                            (bind == STB_LOCAL || vis == STV_HIDDEN || vis == STV_PROTECTED)) {
+                            uint32_t addend; memcpy(&addend, &cs.expected[pos], 4);
+                            const uint32_t symAddr = base + sym.st_value;
+                            const uint32_t val = (type == R_386_32) ? (addend + symAddr) : (addend + symAddr - (base + off));
+                            memcpy(&cs.expected[pos], &val, 4);
+                            resolved = true;
+                        }
+                    }
+                    if (!resolved) {
+                        cs.skipMask[pos] = cs.skipMask[pos + 1] = cs.skipMask[pos + 2] = cs.skipMask[pos + 3] = 1;
+                    }
                 }
             }
         }
@@ -296,6 +326,7 @@ static bool BuildElfBaseline(void* module, const char* path, const struct stat& 
     out.ino = fst.st_ino;
     out.size = fst.st_size;
     out.mtim = fst.st_mtim;
+    out.ctim = fst.st_ctim;
     out.valid = true;
     return true;
 }
@@ -307,7 +338,8 @@ static bool VerifyImpl(void* module, const char* path, uint32_t* mismatchRva, bo
     CachedElfBaseline& cache = ElfBaselineCache();
     const bool same = cache.valid && cache.module == module && cache.dev == st.st_dev &&
         cache.ino == st.st_ino && cache.size == st.st_size &&
-        cache.mtim.tv_sec == st.st_mtim.tv_sec && cache.mtim.tv_nsec == st.st_mtim.tv_nsec;
+        cache.mtim.tv_sec == st.st_mtim.tv_sec && cache.mtim.tv_nsec == st.st_mtim.tv_nsec &&
+        cache.ctim.tv_sec == st.st_ctim.tv_sec && cache.ctim.tv_nsec == st.st_ctim.tv_nsec;
     if (!same && !BuildElfBaseline(module, path, st, cache)) return false;
 
     const unsigned char* image = static_cast<const unsigned char*>(module);

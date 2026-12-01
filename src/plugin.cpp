@@ -336,7 +336,7 @@ public:
 #endif
         } else { patches.SetLoad(!mode.Background()&&config.wanted(SGT_SETTING_LOAD)); patches.SetMaterials(!mode.Background()&&config.wanted(SGT_SETTING_MATERIALS)); Memory(!mode.Background()&&config.wanted(SGT_SETTING_RESTORE_MEMORY)); reconnect.SetEnabled(!mode.Background()&&config.wanted(SGT_SETTING_RECONNECT),limit);
 #ifndef _WIN32
-            sgt::linux_threadpool::SetEnabled(config.wanted(SGT_SETTING_LOAD));
+            sgt::linux_threadpool::SetEnabled(!mode.Background()&&config.wanted(SGT_SETTING_LOAD));
 #endif
         }
         for (unsigned i=SGT_SETTING_AMBIENT;i<=SGT_SETTING_LIGHTMAPS;++i) sgt::native::Request(i,!p && config.wanted(i));
@@ -394,7 +394,7 @@ public:
         if (setting==SGT_SETTING_LOAD) {
             patches.SetLoad(use);
 #ifndef _WIN32
-            sgt::linux_threadpool::SetEnabled(base);
+            sgt::linux_threadpool::SetEnabled(use);
 #endif
         }
         else if (setting==SGT_SETTING_MATERIALS) patches.SetMaterials(use);
