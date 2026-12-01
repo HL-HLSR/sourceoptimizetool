@@ -1,6 +1,10 @@
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#else
+#include "../sgt_posix.h"
+#endif
 #include <new>
 #include "shader_reset.h"
 #include "boundary_guard.h"
@@ -12,7 +16,11 @@ namespace sgt { namespace shader_reset {
 static Scheduler scheduler;
 static IVEngineClient* client = NULL;
 static IMaterialSystem* materials = NULL;
+#ifdef _WIN32
 static DWORD owner = 0;
+#else
+static uint32_t owner = 0;
+#endif
 static bool initialized = false, callbacks = false, resident = false;
 static std::atomic<bool> callback_active(false), foreign_callback(false);
 static std::atomic<uint32_t> release_thread(0), restore_thread(0);
@@ -32,6 +40,7 @@ void SetBoundaryReaderForTests(BoundaryReader* reader) {
     if (!initialized) boundary_reader = reader ? reader : boundary_guard;
 }
 #endif
+#ifdef _WIN32
 static bool Owner() { return owner && owner == GetCurrentThreadId(); }
 static void Released() {
     if (!callback_active.load()) return;
@@ -52,12 +61,34 @@ static bool PinCallbacks() {
         reinterpret_cast<LPCWSTR>(&Released), &module)) return false;
     resident = true; return true;
 }
+#else
+static bool Owner() { return owner && owner == posix::CurrentThreadId(); }
+static void Released() {
+    if (!callback_active.load()) return;
+    const uint32_t thread = posix::CurrentThreadId(); release_thread.store(thread);
+    if (thread != owner) foreign_callback.store(true);
+    scheduler.Released();
+}
+static void Restored(int flags) {
+    if (!callback_active.load()) return;
+    const uint32_t thread = posix::CurrentThreadId(); restore_thread.store(thread);
+    if (thread != owner) foreign_callback.store(true);
+    scheduler.Restored(flags);
+}
+static bool PinCallbacks() {
+    if (resident) return true;
+    if (!posix::PinAddress(reinterpret_cast<const void*>(&Released))) return false;
+    resident = true; return true;
+}
+#endif
 // The later public IsInFrame dispatch is permitted only by the separate exact
 // target guard. Failure returns an unknown sample and never calls that slot.
 static bool ReadPublicSample(Sample& out) {
     out.frame_state_known = boundary_reader->Read(materials, out.in_frame);
     if (!out.frame_state_known) return true;
+#ifdef _WIN32
     __try {
+#endif
         out.scene_ready = client->IsConnected() && client->IsInGame() && !client->IsDrawingLoadingImage();
         if (!out.scene_ready) return true;
         out.material_thread_mode = static_cast<int>(materials->GetThreadMode());
@@ -69,14 +100,20 @@ static bool ReadPublicSample(Sample& out) {
         out.aa_quality = config.m_nAAQuality; out.config_flags = config.m_Flags;
         out.resizing = config.Resizing();
         return true;
+#ifdef _WIN32
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+#endif
 }
 static bool PublicCleanup(bool recompute) {
+#ifdef _WIN32
     __try {
+#endif
         // The supported engine's original public virtual call uses +0x108.
         // The isolated build verifies this typed SDK call compiles to +0x108.
         materials->UncacheUnusedMaterials(recompute); return true;
+#ifdef _WIN32
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+#endif
 }
 class PublicBackend : public Backend {
 public:
@@ -95,7 +132,12 @@ void Initialize(void* engine_client, void* material_system) {
         if (!Owner()) return;
         Stop();
     }
-    owner = GetCurrentThreadId(); client = static_cast<IVEngineClient*>(engine_client);
+#ifdef _WIN32
+    owner = GetCurrentThreadId();
+#else
+    owner = posix::CurrentThreadId();
+#endif
+    client = static_cast<IVEngineClient*>(engine_client);
     materials = static_cast<IMaterialSystem*>(material_system);
     scheduler.Initialize(); foreign_callback.store(false); release_thread.store(0); restore_thread.store(0);
     initialized = true;

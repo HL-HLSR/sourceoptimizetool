@@ -1,0 +1,7 @@
+{
+    global:
+        CreateInterface;
+        SGT_GetAPI;
+    local:
+        *;
+};

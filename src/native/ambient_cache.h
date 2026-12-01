@@ -7,6 +7,9 @@
 #include <new>
 #include <utility>
 #include <float.h>
+#ifndef _MCW_EM
+#define _MCW_EM 0x0000003fu
+#endif
 
 namespace gh_ambient {
 

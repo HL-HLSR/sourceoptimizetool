@@ -24,7 +24,11 @@ public:
 private:
     MaterialBoundaryGuard(const MaterialBoundaryGuard&);
     MaterialBoundaryGuard& operator=(const MaterialBoundaryGuard&);
+#ifdef _WIN32
     HMODULE module_;
+#else
+    void* module_;
+#endif
     bool qualified_;
     ReadLockedImage disk_;
     const char* reason_;

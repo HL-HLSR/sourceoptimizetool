@@ -2,7 +2,11 @@
 #define SGT_NATIVE_SAFETY_H
 #include "lightstyle_cache_core.h"
 #include <stdint.h>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <pthread.h>
+#endif
 
 namespace sgt { namespace native {
 // A second original execution must reach Confirm even when its result is not
@@ -47,6 +51,7 @@ private:
 // not a GPU fence and does not establish physical device quiescence.
 class RendererEpochGate {
 public:
+#ifdef _WIN32
     RendererEpochGate():available_(1),generation_(1){InitializeSRWLock(&lock_);}
     bool Available()const{return InterlockedCompareExchange(const_cast<volatile LONG*>(&available_),0,0)!=0;}
     uint32_t Generation()const{return static_cast<uint32_t>(InterlockedCompareExchange(const_cast<volatile LONG*>(&generation_),0,0));}
@@ -71,6 +76,32 @@ public:
     }
 private:
     SRWLOCK lock_;volatile LONG available_,generation_;
+#else
+    RendererEpochGate():available_(1),generation_(1){pthread_rwlock_init(&lock_,NULL);}
+    bool Available()const{return __sync_val_compare_and_swap(const_cast<volatile int*>(&available_),0,0)!=0;}
+    uint32_t Generation()const{return static_cast<uint32_t>(__sync_val_compare_and_swap(const_cast<volatile int*>(&generation_),0,0));}
+    void Released(){
+        pthread_rwlock_wrlock(&lock_);__sync_lock_test_and_set(&available_,0);
+        __sync_fetch_and_add(&generation_,1);pthread_rwlock_unlock(&lock_);
+    }
+    void Restored(){
+        pthread_rwlock_wrlock(&lock_);__sync_fetch_and_add(&generation_,1);
+        __sync_lock_test_and_set(&available_,1);pthread_rwlock_unlock(&lock_);
+    }
+    void Changed(){
+        pthread_rwlock_wrlock(&lock_);__sync_fetch_and_add(&generation_,1);
+        pthread_rwlock_unlock(&lock_);
+    }
+    bool TryWriteDeadline(const RestoreDrawArm&arm,volatile int32_t*deadline,
+        int32_t expected,int32_t replacement,int32_t&prior){
+        pthread_rwlock_rdlock(&lock_);
+        const bool stable=arm.RendererMatches(Available(),Generation());
+        if(stable)prior=__sync_val_compare_and_swap(deadline,expected,replacement);
+        pthread_rwlock_unlock(&lock_);return stable;
+    }
+private:
+    pthread_rwlock_t lock_;volatile int available_,generation_;
+#endif
     RendererEpochGate(const RendererEpochGate&);RendererEpochGate&operator=(const RendererEpochGate&);
 };
 }}

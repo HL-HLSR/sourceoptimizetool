@@ -3,6 +3,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <float.h>
+#ifndef _MCW_EM
+#define _MCW_EM 0x0000003fu
+#endif
 namespace gh_style {
 struct Key {uint32_t size,flags,styleIds,styleValues[4],mxcsr,x87control,x87status;};
 inline bool MaskedEnvironment(const Key&key){return (key.mxcsr&0x1f80)==0x1f80&&(key.x87control&_MCW_EM)==_MCW_EM;}

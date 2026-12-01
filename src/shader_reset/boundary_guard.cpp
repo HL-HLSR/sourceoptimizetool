@@ -2,6 +2,7 @@
 #include "materialsystem/imaterialsystem.h"
 #include <stdint.h>
 
+#ifdef _WIN32
 namespace sgt { namespace shader_reset {
 // Independent material_boundary_rea public SDK witness and exact shipped PE
 // evidence. RVAs are relative to the actual loaded base, including relocation.
@@ -102,3 +103,72 @@ bool MaterialBoundaryGuard::Read(void* materials, bool& inside) {
     }
 }
 }}
+#else
+#include <elf.h>
+namespace sgt { namespace shader_reset {
+// Exact Sep 29 2014 Linux materialsystem.so (Depot 243734, manifest 2038873838433757169)
+static const char kMaterialSha[] = "7538f87b6faedc773e6f15b97e2a4f348fefab0b00f5b004ecf63e4d9f15dc16";
+static const unsigned kVtableRva = 0x000ec168u, kSingletonRva = 0x00133b40u;
+static const unsigned kIsInFrameRva = 0x0003dd70u, kIsInFrameSlot = 117u;
+static const unsigned char kIsInFrameBody[] = {
+    0x55, 0x89, 0xe5, 0x8b, 0x45, 0x08, 0x5d, 0x0f, 0xb6, 0x80, 0x53, 0x2a, 0x00, 0x00, 0xc3
+};
+MaterialBoundaryGuard::MaterialBoundaryGuard() : module_(NULL), qualified_(false),
+    reason_("unavailable: material boundary guard not initialized") {}
+MaterialBoundaryGuard::~MaterialBoundaryGuard() { Close(); }
+void MaterialBoundaryGuard::Close() {
+    disk_.Close();
+    module_ = NULL; qualified_ = false;
+    reason_ = "unavailable: material boundary guard closed";
+}
+bool MaterialBoundaryGuard::Initialize(void* materials) {
+    Close();
+    if (sizeof(void*) != 4) { reason_ = "unavailable: material boundary guard requires x86"; return false; }
+    char path[4096] = {};
+    module_ = posix::FindModuleBase("materialsystem.so", path, sizeof(path));
+    if (!module_ || !path[0]) {
+        reason_ = "unavailable: materialsystem.so is not already loaded"; return false;
+    }
+    if (!disk_.Open(path, kMaterialSha)) {
+        reason_ = "unavailable: material whole-file SHA256/read lock failed"; return false;
+    }
+    qualified_ = CheckLive(materials);
+    return qualified_;
+}
+bool MaterialBoundaryGuard::CheckLive(void* materials) {
+    if (!module_ || posix::FindModuleBase("materialsystem.so", NULL, 0) != module_ || !disk_.HeldIdentityMatches()) {
+        reason_ = "unavailable: held material module/disk identity changed"; return false;
+    }
+    unsigned char* base = reinterpret_cast<unsigned char*>(module_);
+    if (!posix::AddressInModule(module_, base, sizeof(Elf32_Ehdr))) {
+        reason_ = "unavailable: material ELF header is unreadable"; return false;
+    }
+    const Elf32_Ehdr* eh = reinterpret_cast<const Elf32_Ehdr*>(base);
+    if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 || eh->e_ident[EI_CLASS] != ELFCLASS32 ||
+        eh->e_type != ET_DYN || eh->e_machine != EM_386) {
+        reason_ = "unavailable: material ELF32 target identity differs"; return false;
+    }
+    if (materials != base + kSingletonRva ||
+        !posix::AddressInModule(module_, materials, sizeof(void*)) ||
+        !posix::AddressInModule(module_, base + kSingletonRva + 0x2a53, 1) ||
+        !posix::AddressInModule(module_, base + kVtableRva, (kIsInFrameSlot + 1) * sizeof(void*)) ||
+        !posix::AddressInModule(module_, base + kIsInFrameRva, sizeof(kIsInFrameBody)) ||
+        !posix::CheckRangePerms(base + kIsInFrameRva, sizeof(kIsInFrameBody), false, true, true)) {
+        reason_ = "unavailable: material singleton/image region identity differs"; return false;
+    }
+    void** table = *reinterpret_cast<void***>(materials);
+    if (table != reinterpret_cast<void**>(base + kVtableRva) || table[kIsInFrameSlot] != base + kIsInFrameRva ||
+        memcmp(base + kIsInFrameRva, kIsInFrameBody, sizeof(kIsInFrameBody)) != 0) {
+        reason_ = "unavailable: material IsInFrame vtable/target/body differs"; return false;
+    }
+    reason_ = "qualified: exact public IsInFrame target is a read-only byte return";
+    return true;
+}
+bool MaterialBoundaryGuard::Read(void* materials, bool& inside) {
+    if (!qualified_) return false;
+    if (!CheckLive(materials)) { qualified_ = false; return false; }
+    inside = static_cast<IMaterialSystem*>(materials)->IsInFrame();
+    return true;
+}
+}}
+#endif

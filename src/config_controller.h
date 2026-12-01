@@ -1,6 +1,12 @@
 #ifndef SGT_CONFIG_CONTROLLER_H
 #define SGT_CONFIG_CONTROLLER_H
 #include "../include/sgt_api.h"
+#ifdef min
+#undef min
+#endif
+#ifdef max
+#undef max
+#endif
 #include <string>
 namespace sgt {
 const char* CanonicalName(unsigned setting);

@@ -1,3 +1,4 @@
+#ifdef _WIN32
 #include "hitch_profiler.h"
 #include <windows.h>
 #include <wincrypt.h>
@@ -416,3 +417,451 @@ bool GetStatus(Status& s) {
 Scope::Scope(const char* name,const char* detail,const char* file,unsigned line,unsigned flags,unsigned role):token_(Begin(role,name,detail,file,line,flags)){}
 Scope::~Scope() { End(token_); }
 }}
+#else
+#include "hitch_profiler.h"
+#include "../sgt_posix.h"
+#include <stdio.h>
+#include <string.h>
+#include <wchar.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <time.h>
+
+namespace sgt { namespace hitch {
+namespace {
+const unsigned RingCount=16384,MaxDepth=64,MaxStats=256;
+const unsigned long long MaxBytes=16ULL*1024*1024,FooterReserve=128ULL*1024;
+struct Event {
+    unsigned kind,thread,role,token,parent,line,flags,frame,epoch;
+    int tick;
+    unsigned long long time,duration,covered,rejectedFrameCalls;
+    char name[64],detail[128],file[96],map[64];
+};
+struct Span { Event event; unsigned flags; };
+struct PendingEnd { volatile int ready; unsigned token; unsigned long long time; };
+struct Stat { char name[64],file[96]; unsigned role,line; unsigned long long count,total,maximum,hist[6]; };
+struct Recorder {
+    volatile int enabled,closing,lock,dropped,stop,writerError,pendingCount;
+    unsigned owner,level,threshold,head,tail,count,depth,nextToken,frame,epoch,flags;
+    int tick;
+    unsigned long long frequency,start,heartbeat,covered,events,hitches,bytes,canceled;
+    unsigned long long frameAccepted,heartbeatFrameRejected;
+    volatile int64_t frameRejected __attribute__((aligned(8)));
+    volatile int64_t frameRejectedFp __attribute__((aligned(8)));
+    volatile int64_t frameRejectedOwner __attribute__((aligned(8)));
+    volatile int64_t frameRejectedLock __attribute__((aligned(8)));
+    volatile int64_t writerFlushCalls __attribute__((aligned(8)));
+    volatile int64_t writerFlushTicks __attribute__((aligned(8)));
+    volatile int64_t writerFlushMaxTicks __attribute__((aligned(8)));
+    char directory[1024],pathUtf8[1536];
+    wchar_t path[1024];
+    char metadata[4096],reason[128],map[64],notices[8][256];
+    unsigned noticeHead,noticeTail,noticeCount;
+    Event ring[RingCount]; Span stack[MaxDepth]; PendingEnd pending[MaxDepth]; Stat stats[MaxStats]; unsigned statCount;
+    pthread_t worker; bool hasWorker; volatile int workerDone;
+};
+static Recorder r;
+
+class PreserveFp {
+public:
+    __attribute__((always_inline)) inline PreserveFp() { asm volatile("fxsave %0" : "=m"(state)); }
+    __attribute__((always_inline)) inline ~PreserveFp() { asm volatile("fxrstor %0" : : "m"(state)); }
+    bool Masked() const {
+        unsigned short fcw = 0; unsigned mxcsr = 0;
+        memcpy(&fcw, state, sizeof(fcw));
+        memcpy(&mxcsr, state + 24, sizeof(mxcsr));
+        return (fcw & 0x3f) == 0x3f && (mxcsr & 0x1f80) == 0x1f80;
+    }
+private:
+    unsigned char state[512] __attribute__((aligned(16)));
+};
+
+static bool Lock() { return __sync_bool_compare_and_swap(&r.lock, 0, 1); }
+static void Unlock() { __sync_lock_release(&r.lock); }
+static void Drop() { __sync_fetch_and_add(&r.dropped, 1); }
+static unsigned long long ReadCounter(volatile int64_t& counter) { return static_cast<unsigned long long>(__sync_val_compare_and_swap(&counter, 0, 0)); }
+static void RejectFrame(volatile int64_t& reason) {
+    __sync_fetch_and_add(&reason, 1); __sync_fetch_and_add(&r.frameRejected, 1); Drop();
+}
+static unsigned long long Clock() { return posix::MonotonicNs(); }
+static bool FlushReport(int fd, unsigned& error) {
+    unsigned long long began=Clock();
+    int rc = fsync(fd);
+    int failure = (rc == 0) ? 0 : errno;
+    unsigned long long ended=Clock();
+    unsigned long long elapsed = ended>=began ? ended-began : 0;
+    __sync_fetch_and_add(&r.writerFlushCalls, 1);
+    __sync_fetch_and_add(&r.writerFlushTicks, static_cast<int64_t>(elapsed));
+    if (elapsed > ReadCounter(r.writerFlushMaxTicks)) __sync_lock_test_and_set(&r.writerFlushMaxTicks, static_cast<int64_t>(elapsed));
+    if (rc != 0) error = failure ? static_cast<unsigned>(failure) : static_cast<unsigned>(EIO);
+    return rc == 0;
+}
+static void Copy(char* out,size_t cap,const char* text) {
+    size_t i=0; if(text) for(;i+1<cap&&text[i];++i) { unsigned char c=(unsigned char)text[i]; out[i]=(c<32||c==127)?' ':char(c); } out[i]=0;
+}
+static unsigned long long Micros(unsigned long long ticks) { return ticks / 1000ULL; }
+static void Notice(const char* text) {
+    if(r.noticeCount==8) { r.noticeTail=(r.noticeTail+1)%8; --r.noticeCount; }
+    Copy(r.notices[r.noticeHead],256,text); r.noticeHead=(r.noticeHead+1)%8; ++r.noticeCount;
+}
+static void Context(Event& e,unsigned kind,unsigned long long now) {
+    memset(&e,0,sizeof e); e.kind=kind; e.time=now; e.thread=posix::CurrentThreadId(); e.frame=r.frame; e.epoch=r.epoch;
+    e.tick=r.tick; e.flags=r.flags; Copy(e.map,sizeof e.map,r.map);
+}
+static void Enqueue(const Event& e) {
+    if(r.count==RingCount) { Drop(); return; }
+    r.ring[r.head]=e; r.head=(r.head+1)%RingCount; ++r.count; ++r.events;
+}
+static bool Owner() { return posix::CurrentThreadId()==r.owner; }
+static void DrainPending();
+static bool Producer(PreserveFp& fp,bool owner) {
+    if(!fp.Masked()||(owner&&!Owner())) { Drop(); return false; }
+    if(!Lock()) { Drop(); return false; }
+    if(!r.enabled) { Unlock(); return false; }
+    if(owner) DrainPending();
+    return true;
+}
+static unsigned Enabled() { return static_cast<unsigned>(r.enabled); }
+static unsigned Begin(unsigned role,const char* name,const char* detail,const char* file,unsigned line,unsigned flags) {
+    if(!r.enabled) return 0;
+    if((flags&SGT_TRACE_DEEP)&&r.level<2) return 0;
+    PreserveFp fp;
+    if(!Producer(fp,true)) return 0;
+    if(r.depth==MaxDepth) { Drop(); Unlock(); return 0; }
+    Span& span=r.stack[r.depth]; Context(span.event,1,Clock());
+    span.event.role=role; span.event.line=line; span.event.parent=r.depth?r.stack[r.depth-1].event.token:0;
+    if(++r.nextToken==0) ++r.nextToken;
+    span.event.token=r.nextToken; span.flags=flags;
+    Copy(span.event.name,64,name); Copy(span.event.detail,128,detail); Copy(span.event.file,96,file);
+    ++r.depth; unsigned token=span.event.token; Unlock(); return token;
+}
+static void UpdateStat(const Event& e) {
+    unsigned i=0; for(;i<r.statCount;++i) if(r.stats[i].role==e.role&&r.stats[i].line==e.line&&!strcmp(r.stats[i].name,e.name)&&!strcmp(r.stats[i].file,e.file)) break;
+    if(i==r.statCount) { if(i==MaxStats) { Drop(); return; } ++r.statCount; memset(&r.stats[i],0,sizeof(Stat)); Copy(r.stats[i].name,64,e.name); Copy(r.stats[i].file,96,e.file); r.stats[i].role=e.role; r.stats[i].line=e.line; }
+    Stat& s=r.stats[i]; ++s.count; s.total+=e.duration; if(s.maximum<e.duration) s.maximum=e.duration;
+    unsigned long long ms=Micros(e.duration)/1000;
+    unsigned bucket=ms<1?0:ms<5?1:ms<20?2:ms<50?3:ms<100?4:5; ++s.hist[bucket];
+}
+static void FinishTop(unsigned long long ended) {
+    Span& span=r.stack[--r.depth]; span.event.duration=ended>=span.event.time?ended-span.event.time:0;
+    if(!r.depth) { unsigned long long since=span.event.time>r.heartbeat?span.event.time:r.heartbeat; if(ended>since) r.covered+=ended-since; }
+    UpdateStat(span.event);
+    if(span.event.duration>=r.frequency*r.threshold/1000) { ++r.hitches; Enqueue(span.event); }
+}
+static void DrainPending() {
+    if(!r.pendingCount) return;
+    for(unsigned depth=0;depth<MaxDepth&&r.depth;++depth) {
+        bool found=false;
+        for(unsigned i=0;i<MaxDepth;++i) {
+            PendingEnd& p=r.pending[i];
+            if(__sync_val_compare_and_swap(&p.ready,2,2)==2&&p.token==r.stack[r.depth-1].event.token) {
+                if(p.time) FinishTop(p.time);
+                else { Event& e=r.stack[--r.depth].event; e.kind=6; ++r.canceled; Enqueue(e); }
+                __sync_lock_test_and_set(&p.ready,0); __sync_fetch_and_sub(&r.pendingCount,1); found=true; break;
+            }
+        }
+        if(!found) break;
+    }
+}
+static void QueueEnd(unsigned token,unsigned long long time) {
+    for(unsigned i=0;i<MaxDepth;++i) {
+        PendingEnd& p=r.pending[i];
+        if(__sync_bool_compare_and_swap(&p.ready,0,1)) { p.token=token; p.time=time; __sync_fetch_and_add(&r.pendingCount,1); __sync_lock_test_and_set(&p.ready,2); return; }
+    }
+    Drop();
+}
+static void End(unsigned token) {
+    if(!r.enabled||!token) return;
+    PreserveFp fp;
+    if(!Owner()) { Drop(); return; }
+    if(!fp.Masked()) { Drop(); QueueEnd(token,0); return; }
+    if(!Lock()) { Drop(); QueueEnd(token,Clock()); return; }
+    if(!r.enabled) { Unlock(); return; }
+    DrainPending();
+    if(!r.depth||r.stack[r.depth-1].event.token!=token) { Drop(); Unlock(); return; }
+    FinishTop(Clock()); Unlock();
+}
+static void Mark(unsigned role,const char* name,const char* detail) {
+    if(!r.enabled) return;
+    PreserveFp fp; if(!Producer(fp,true)) return;
+    Event e; Context(e,2,Clock()); e.role=role; Copy(e.name,64,name); Copy(e.detail,128,detail); Enqueue(e); Unlock();
+}
+static void Frame(unsigned flags,const char* map,int tick) {
+    if(!r.enabled) return;
+    PreserveFp fp;
+    if(!fp.Masked()) { RejectFrame(r.frameRejectedFp); return; }
+    if(!Owner()) { RejectFrame(r.frameRejectedOwner); return; }
+    if(!Lock()) { RejectFrame(r.frameRejectedLock); return; }
+    if(!r.enabled) { Unlock(); return; }
+    DrainPending();
+    unsigned long long rejected=ReadCounter(r.frameRejected);
+    unsigned long long now=Clock();
+    if(r.heartbeat&&now-r.heartbeat>=r.frequency*r.threshold/1000) {
+        Event e; Context(e,3,now); e.duration=now-r.heartbeat; e.covered=r.covered;
+        e.rejectedFrameCalls=rejected-r.heartbeatFrameRejected;
+        if(r.depth) { unsigned long long since=r.stack[0].event.time>r.heartbeat?r.stack[0].event.time:r.heartbeat; e.covered+=now-since; }
+        if(e.covered>e.duration) e.covered=e.duration;
+        Copy(e.name,64,"frame interval; unexplained remainder unattributed"); Enqueue(e); ++r.hitches;
+    }
+    if(map&&strcmp(r.map,map)) ++r.epoch;
+    Copy(r.map,64,map); r.flags=flags; r.tick=tick; ++r.frame; ++r.frameAccepted;
+    r.heartbeat=now; r.heartbeatFrameRejected=rejected; r.covered=0; Unlock();
+}
+static const SGT_TraceAPI api={sizeof(SGT_TraceAPI),1,Enabled,Begin,End,Mark,Frame};
+static const char* Category(unsigned flags) { return (flags&SGT_TRACE_LOADING)?"load":(flags&SGT_TRACE_PAUSED)?"paused":!(flags&SGT_TRACE_FOREGROUND)?"background":"gameplay"; }
+
+class ReportWriter {
+public:
+    ReportWriter():fd(-1),bytes(0),error(0),truncated(false){}
+    int fd; unsigned long long bytes; unsigned error; bool truncated;
+    bool Write(const char* text,bool footer=false) {
+        size_t n=strlen(text); unsigned long long limit=footer?MaxBytes:MaxBytes-FooterReserve;
+        if(bytes+n>limit) { truncated=true; return false; }
+        size_t done=0;
+        while(done<n) {
+            ssize_t w=write(fd,text+done,n-done);
+            if(w<0) { if(errno==EINTR) continue; error=errno?static_cast<unsigned>(errno):static_cast<unsigned>(EIO); return false; }
+            if(w==0) { error=static_cast<unsigned>(EIO); return false; }
+            done+=static_cast<size_t>(w);
+        }
+        bytes+=done; return true;
+    }
+};
+
+static void ModuleHash(ReportWriter& w,const char* soname,const char* label) {
+    char line[4608], path[4096]={};
+    if(soname) {
+        if(!posix::FindModuleBase(soname,path,sizeof(path))||!path[0]) {
+            snprintf(line,sizeof(line),"module_absent name=[%s]\n",label); w.Write(line); return;
+        }
+    } else {
+        ssize_t n=readlink("/proc/self/exe",path,sizeof(path)-1);
+        if(n<=0) { w.Write("module_filehash unavailable=module_path\n"); return; }
+        path[n]=0;
+    }
+    char sha[65]={}; uint64_t sz=0;
+    const bool ok=posix::HashFileSha256(path,sha,&sz);
+    snprintf(line,sizeof(line),"module_filehash name=[%s] sha256=%s stable=%u error=%u size=%llu not_memory_image=1 path=[%s]\n",
+        label,ok?sha:"",ok?1u:0u,ok?0u:static_cast<unsigned>(EIO),(unsigned long long)sz,path);
+    w.Write(line);
+}
+
+static void ProcessSample(ReportWriter& w,unsigned long long& previousCpu) {
+    struct rusage ru; memset(&ru,0,sizeof(ru));
+    bool haveCpu = getrusage(RUSAGE_SELF,&ru)==0;
+    unsigned long long cpu = haveCpu ? ((unsigned long long)(ru.ru_utime.tv_sec+ru.ru_stime.tv_sec)*10000000ULL + (unsigned long long)(ru.ru_utime.tv_usec+ru.ru_stime.tv_usec)*10ULL) : 0;
+    unsigned long rssPages=0, virtPages=0;
+    bool haveMem=false;
+    FILE* f=fopen("/proc/self/statm","r");
+    if(f) { if(fscanf(f,"%lu %lu",&virtPages,&rssPages)==2) haveMem=true; fclose(f); }
+    long ps=sysconf(_SC_PAGESIZE); if(ps<=0) ps=4096;
+    char line[512];
+    snprintf(line,sizeof(line),"process_sample us=%llu architecture=x86 private_bytes=%llu working_set_bytes=%llu memory_ok=%u cpu_total_100ns=%llu cpu_delta_100ns=%llu cpu_ok=%u\n",
+        Micros(Clock()-r.start),(unsigned long long)virtPages*(unsigned long long)ps,(unsigned long long)rssPages*(unsigned long long)ps,
+        haveMem?1u:0u,cpu,previousCpu&&cpu>=previousCpu?cpu-previousCpu:0ULL,haveCpu?1u:0u);
+    previousCpu=cpu; w.Write(line);
+}
+
+static bool Folder(const char* path) {
+    if(mkdir(path,0755)==0) return true;
+    if(errno!=EEXIST) return false;
+    struct stat st;
+    return lstat(path,&st)==0 && S_ISDIR(st.st_mode);
+}
+
+static bool Open(ReportWriter& w) {
+    char p1[1280], p2[1408], full[1536];
+    if(!Folder(r.directory)) return false;
+    snprintf(p1,sizeof(p1),"%s/diagnostics",r.directory); if(!Folder(p1)) return false;
+    snprintf(p2,sizeof(p2),"%s/sourceoptimizetool",p1); if(!Folder(p2)) return false;
+    struct timespec ts; clock_gettime(CLOCK_REALTIME,&ts);
+    struct tm utc; gmtime_r(&ts.tv_sec,&utc);
+    snprintf(full,sizeof(full),"%s/sgt-trace-%04u%02u%02u-%02u%02u%02u-%03u-%u-%u.txt",p2,
+        (unsigned)(utc.tm_year+1900),(unsigned)(utc.tm_mon+1),(unsigned)utc.tm_mday,
+        (unsigned)utc.tm_hour,(unsigned)utc.tm_min,(unsigned)utc.tm_sec,(unsigned)(ts.tv_nsec/1000000),
+        (unsigned)getpid(),r.nextToken);
+    w.fd=open(full,O_WRONLY|O_CREAT|O_EXCL,0644);
+    if(w.fd<0) return false;
+    for(unsigned attempt=0;attempt<100;++attempt) {
+        if(Lock()) { posix::CopyTrunc(r.pathUtf8,sizeof(r.pathUtf8),full); posix::Utf8ToWide(full,r.path,1024); Unlock(); break; }
+        usleep(1000);
+    }
+    return true;
+}
+
+static void FormatEvent(ReportWriter& w,const Event& e) {
+    char line[1024];
+    if(e.kind==6) {
+        snprintf(line,sizeof(line),"event kind=scope_canceled begin_us=%llu duration_us=unknown reason=unsupported_fp thread=%u role=%u scope=%u parent=%u frame=%u tick=%d epoch=%u category=%s map=[%s] name=[%s] detail=[%s] source=[%s:%u]\n",
+            Micros(e.time-r.start),e.thread,e.role,e.token,e.parent,e.frame,e.tick,e.epoch,Category(e.flags),e.map,e.name,e.detail,e.file,e.line);
+        w.Write(line); return;
+    }
+    snprintf(line,sizeof(line),"event kind=%s us=%llu duration_us=%llu thread=%u role=%u scope=%u parent=%u frame=%u tick=%d epoch=%u category=%s map=[%s] name=[%s] detail=[%s] source=[%s:%u]\n",
+        e.kind==1?"slow_scope":e.kind==2?"mark":e.kind==3?"frame_gap":e.kind==4?"resource_open":"watchdog",
+        Micros(e.time-r.start),Micros(e.duration),e.thread,e.role,e.token,e.parent,e.frame,e.tick,e.epoch,Category(e.flags),e.map,e.name,e.detail,e.file,e.line);
+    w.Write(line);
+    if(e.kind==3) { snprintf(line,sizeof(line),"coverage known_scope_us=%llu unattributed_us=%llu frame=%u union_of_top_level_scopes=1\n",Micros(e.covered),Micros(e.duration-e.covered),e.frame); w.Write(line); }
+    if(e.kind==3||e.kind==5) {
+        snprintf(line,sizeof(line),"heartbeat kind=%s interval_begin_us=%llu interval_end_us=%llu rejected_frame_calls=%llu interval_status=%s single_frame_proven=0 frame=%u\n",
+            e.kind==3?"frame_gap":"watchdog",Micros(e.time-e.duration-r.start),Micros(e.time-r.start),e.rejectedFrameCalls,e.rejectedFrameCalls?"rejected_calls_present":"no_rejected_calls_observed",e.frame);
+        w.Write(line);
+    }
+}
+
+static void* Worker(void*) {
+    ReportWriter w; char line[2048];
+    if(!Open(w)) {
+        int err=errno?errno:ENOENT;
+        __sync_lock_test_and_set(&r.writerError,err);
+        __sync_lock_test_and_set(&r.enabled,0);
+        if(Lock()) { Notice("trace writer failed to open report; inspect trace_status"); Unlock(); }
+        __sync_lock_test_and_set(&r.closing,0);
+        __sync_lock_test_and_set(&r.workerDone,1);
+        return NULL;
+    }
+    snprintf(line,sizeof(line),"SGT_TRACE format=1 api=1 qpc_frequency=%llu threshold_ms=%u level=%u ring=16384 nesting=64 stats=256 byte_limit=16777216 fixed_storage_bytes=%u event_bytes=%u label_bytes=64 detail_bytes=128 file_bytes=96\n",
+        r.frequency,r.threshold,r.level,(unsigned)sizeof r,(unsigned)sizeof(Event));
+    w.Write(line);
+    w.Write(r.metadata); w.Write("\n");
+    unsigned long long previousCpu=0,lastSample=Clock(); ProcessSample(w,previousCpu);
+    ModuleHash(w,NULL,"hl2_linux");
+    const char* modules[]={"engine.so","client.so","server.so","sourceoptimizetool.so","materialsystem.so","filesystem_stdio.so","vphysics.so","shaderapidx9.so"};
+    for(unsigned m=0;m<8&&!r.stop;++m) ModuleHash(w,modules[m],modules[m]);
+    snprintf(line,sizeof(line),"module_inventory_complete writer_initialization_us=%llu watchdog_sampling_begins_here=1 startup_interval_attribution=unattributed\n",Micros(Clock()-r.start));
+    w.Write(line);
+    unsigned long long lastWatch=0,lastNoticeOrigin=0; Event recent[16],batch[128]; unsigned recentHead=0,recentCount=0;
+    for(;;) {
+        if(Clock()-lastSample>=r.frequency) { ProcessSample(w,previousCpu); lastSample=Clock(); }
+        unsigned budget=0; bool finished=false;
+        while(budget<65536&&!w.error&&!w.truncated) {
+            unsigned count=0;
+            if(Lock()) {
+                DrainPending();
+                while(count<128&&r.count) { batch[count++]=r.ring[r.tail]; r.tail=(r.tail+1)%RingCount; --r.count; }
+                finished=r.stop&&!r.count; Unlock();
+            }
+            if(!count) break;
+            for(unsigned k=0;k<count;++k) {
+                const Event& e=batch[k]; unsigned long long before=w.bytes; FormatEvent(w,e); budget+=(unsigned)(w.bytes-before);
+                if(e.kind==4) { recent[recentHead]=e; recentHead=(recentHead+1)%16; if(recentCount<16) ++recentCount; }
+            }
+        }
+        Event watch; bool show=false;
+        if(Lock()) {
+            DrainPending();
+            unsigned long long now=Clock(),origin=r.heartbeat?r.heartbeat:r.start;
+            if(!r.stop&&now-origin>=r.frequency*r.threshold/1000&&now-lastWatch>=r.frequency*r.threshold/1000) {
+                Context(watch,5,now); watch.thread=r.owner; watch.duration=now-origin;
+                watch.rejectedFrameCalls=ReadCounter(r.frameRejected)-r.heartbeatFrameRejected;
+                if(r.depth) { const Event& active=r.stack[r.depth-1].event; watch.token=active.token; watch.parent=active.parent; watch.role=active.role; watch.line=active.line; Copy(watch.name,64,active.name); Copy(watch.file,96,active.file); Copy(watch.detail,128,"active named span; correlated, not proven cause"); }
+                else Copy(watch.name,64,"unattributed owner heartbeat gap");
+                ++r.hitches; show=true; lastWatch=now;
+                if(lastNoticeOrigin!=origin) { Notice("trace watchdog observed a main-thread heartbeat gap; inspect report"); lastNoticeOrigin=origin; }
+            }
+            r.bytes=w.bytes; finished=r.stop&&!r.count; Unlock();
+        }
+        if(show) { FormatEvent(w,watch); FlushReport(w.fd,w.error); }
+        if(w.truncated||w.error) { __sync_lock_test_and_set(&r.closing,1); __sync_lock_test_and_set(&r.enabled,0); __sync_lock_test_and_set(&r.stop,1); finished=true; }
+        if(finished) break;
+        usleep(20000);
+    }
+    __sync_lock_test_and_set(&r.enabled,0);
+    bool acquired=false; for(unsigned attempt=0;attempt<100&&!acquired;++attempt) { acquired=Lock(); if(!acquired) usleep(1000); }
+    if(acquired) {
+        DrainPending();
+        if(w.truncated) w.Write("TRUNCATED: report reached reserved footer boundary; pending events discarded.\n",true);
+        snprintf(line,sizeof(line),"summary events=%llu dropped=%u hitches=%llu canceled_scopes=%llu unfinished_spans=%u writer_error=%u duration_us=%llu reason=[%s]\n",
+            r.events,(unsigned)r.dropped,r.hitches,r.canceled,r.depth,w.error,Micros(Clock()-r.start),r.reason); w.Write(line,true);
+        for(unsigned i=0;i<r.statCount;++i) { const Stat& s=r.stats[i]; snprintf(line,sizeof(line),"stat name=[%s] source=[%s:%u] role=%u calls=%llu inclusive_sum_us=%llu max_us=%llu hist=%llu,%llu,%llu,%llu,%llu,%llu\n",s.name,s.file,s.line,s.role,s.count,Micros(s.total),Micros(s.maximum),s.hist[0],s.hist[1],s.hist[2],s.hist[3],s.hist[4],s.hist[5]); w.Write(line,true); }
+        r.bytes=w.bytes; r.writerError=static_cast<int>(w.error);
+        Notice(w.error?"trace writer error; inspect trace_status":"trace report complete; inspect trace_status for path"); Unlock();
+    } else {
+        w.Write("summary unavailable=producer_state_busy counters=incomplete\n",true);
+        __sync_lock_test_and_set(&r.writerError,EBUSY);
+    }
+    unsigned flushError=0; if(!FlushReport(w.fd,flushError)) __sync_lock_test_and_set(&r.writerError,static_cast<int>(flushError));
+    close(w.fd);
+    __sync_lock_test_and_set(&r.closing,0);
+    __sync_lock_test_and_set(&r.workerDone,1);
+    return NULL;
+}
+}
+bool Initialize(unsigned ownerThread) {
+    if(!ownerThread) return false;
+    if(r.owner) return r.owner==ownerThread;
+    r.frequency=1000000000ULL; r.owner=ownerThread; return true;
+}
+const SGT_TraceAPI* GetAPI(unsigned version) {
+    if(version!=1) return NULL;
+    if(!posix::PinAddress(reinterpret_cast<const void*>(&GetAPI))) return NULL;
+    return &api;
+}
+bool Start(const wchar_t* directory,unsigned thresholdMs,unsigned level,const char* metadata) {
+    if(!Owner()||!r.frequency||!directory||!*directory||wcslen(directory)>=700||thresholdMs<5||thresholdMs>10000||level<1||level>2||r.enabled||r.closing) return false;
+    if(!GetAPI(1)) return false;
+    if(r.hasWorker) {
+        if(!__sync_val_compare_and_swap(&r.workerDone,0,0)) return false;
+        pthread_join(r.worker,NULL); r.hasWorker=false;
+    }
+    if(!Lock()) return false;
+    r.head=r.tail=r.count=r.depth=r.statCount=r.frame=r.epoch=r.flags=0; r.tick=0; r.events=r.hitches=r.bytes=r.canceled=0; r.dropped=r.writerError=r.stop=0;
+    r.frameAccepted=r.heartbeatFrameRejected=0;
+    __sync_lock_test_and_set(&r.frameRejected,0); __sync_lock_test_and_set(&r.frameRejectedFp,0);
+    __sync_lock_test_and_set(&r.frameRejectedOwner,0); __sync_lock_test_and_set(&r.frameRejectedLock,0);
+    __sync_lock_test_and_set(&r.writerFlushCalls,0); __sync_lock_test_and_set(&r.writerFlushTicks,0); __sync_lock_test_and_set(&r.writerFlushMaxTicks,0);
+    memset(r.pending,0,sizeof r.pending);
+    r.pendingCount=0;
+    r.level=level; r.threshold=thresholdMs; r.path[0]=0; r.pathUtf8[0]=0; r.map[0]=r.reason[0]=0;
+    posix::WideToUtf8(directory,r.directory,sizeof(r.directory));
+    Copy(r.metadata,sizeof r.metadata,metadata);
+    r.start=Clock(); r.heartbeat=r.start; r.covered=0; r.enabled=1; r.closing=0; r.workerDone=0;
+    if(pthread_create(&r.worker,NULL,Worker,NULL)!=0) {
+        r.enabled=r.closing=0; r.writerError=errno; Unlock(); return false;
+    }
+    r.hasWorker=true;
+    Notice("trace started; report writer runs in background"); Unlock(); return true;
+}
+void RequestStop(const char* reason) {
+    if(!r.enabled&&!r.closing) return;
+    __sync_lock_test_and_set(&r.closing,1);
+    __sync_lock_test_and_set(&r.enabled,0);
+    if(Lock()) { Copy(r.reason,128,reason); Unlock(); }
+    __sync_lock_test_and_set(&r.stop,1);
+}
+void Shutdown() {
+    RequestStop("shutdown");
+    if(r.hasWorker) {
+        for(int i=0;i<100 && !__sync_val_compare_and_swap(&r.workerDone,0,0);++i) usleep(10000);
+        if(__sync_val_compare_and_swap(&r.workerDone,0,0)) { pthread_join(r.worker,NULL); r.hasWorker=false; }
+    }
+}
+void PumpMain() {}
+void ResourceEvent(const char* path,const char* options) {
+    if(!r.enabled) return;
+    PreserveFp fp; if(!Producer(fp,false)) return;
+    Event e; Context(e,4,Clock()); Copy(e.name,64,"filesystem_open"); Copy(e.detail,128,path); Copy(e.file,96,options); Enqueue(e); Unlock();
+}
+bool TakeConsoleNotice(char* text,size_t capacity) {
+    if(!Owner()||!text||capacity<1||!Lock()) return false;
+    bool have=r.noticeCount!=0;
+    if(have) { Copy(text,capacity,r.notices[r.noticeTail]); r.noticeTail=(r.noticeTail+1)%8; --r.noticeCount; }
+    Unlock(); return have;
+}
+bool GetStatus(Status& s) {
+    if(!Lock()) return false;
+    s.enabled=static_cast<unsigned>(r.enabled); s.closing=static_cast<unsigned>(r.closing); s.level=r.level; s.threshold=r.threshold;
+    s.events=r.events; s.dropped=static_cast<unsigned>(r.dropped); s.hitches=r.hitches; s.writerError=static_cast<unsigned>(r.writerError);
+    s.byteCount=r.bytes; posix::CopyWideTrunc(s.path,1024,r.path);
+    s.frameAccepted=r.frameAccepted; s.frameRejected=ReadCounter(r.frameRejected); s.frameRejectedFp=ReadCounter(r.frameRejectedFp);
+    s.frameRejectedOwner=ReadCounter(r.frameRejectedOwner); s.frameRejectedLock=ReadCounter(r.frameRejectedLock);
+    s.writerFlushCalls=ReadCounter(r.writerFlushCalls);
+    s.writerFlushTotalUs=Micros(ReadCounter(r.writerFlushTicks));
+    s.writerFlushMaxUs=Micros(ReadCounter(r.writerFlushMaxTicks)); Unlock(); return true;
+}
+Scope::Scope(const char* name,const char* detail,const char* file,unsigned line,unsigned flags,unsigned role):token_(Begin(role,name,detail,file,line,flags)){}
+Scope::~Scope() { End(token_); }
+}}
+#endif

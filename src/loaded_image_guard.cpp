@@ -1,8 +1,13 @@
 #include "loaded_image_guard.h"
 #include "loaded_image_guard_impl.h"
+#ifndef _WIN32
+#include "sgt_posix.h"
+#include <string.h>
+#endif
 namespace sgt {
 static EngineMutation mutations[16];
 static unsigned mutation_count=0;
+#ifdef _WIN32
 static DWORD mutation_thread=0;
 static bool OnOwner() {
     if (!mutation_thread) mutation_thread=GetCurrentThreadId();
@@ -18,6 +23,16 @@ static bool ReadableContext(void* module,unsigned rva,unsigned length) {
         size_t(address-static_cast<const unsigned char*>(region.BaseAddress))<=region.RegionSize &&
         length<=region.RegionSize-size_t(address-static_cast<const unsigned char*>(region.BaseAddress));
 }
+#else
+static uint32_t mutation_thread=0;
+static bool OnOwner() {
+    if (!mutation_thread) mutation_thread=posix::CurrentThreadId();
+    return mutation_thread==posix::CurrentThreadId();
+}
+static bool ReadableContext(void* module,unsigned rva,unsigned length) {
+    return module && posix::AddressInModule(module, static_cast<const unsigned char*>(module)+rva, length);
+}
+#endif
 static bool Overlaps(unsigned a,unsigned al,unsigned b,unsigned bl) {
     return a<b+bl && b<a+al;
 }
@@ -52,6 +67,7 @@ const EngineMutation* EngineMutationAt(unsigned index) { return index<mutation_c
 bool CheckEngineLoadedCode(void* module, unsigned* mismatch_rva) {
     if (mismatch_rva) *mismatch_rva=0;
     if (!OnOwner()) return false;
+#ifdef _WIN32
     wchar_t path[32768];
     const DWORD n=GetModuleFileNameW(static_cast<HMODULE>(module),path,sizeof(path)/sizeof(path[0]));
     if (!module || !n || n>=sizeof(path)/sizeof(path[0])) return false;
@@ -59,5 +75,13 @@ bool CheckEngineLoadedCode(void* module, unsigned* mismatch_rva) {
     const bool ok=gh_guard::VerifyLoadedCode(static_cast<HMODULE>(module),path,&mismatch,true);
     if (mismatch_rva) *mismatch_rva=mismatch;
     return ok;
+#else
+    char path[4096];
+    if (!module || !posix::FindModulePathByBase(module, path, sizeof(path))) return false;
+    uint32_t mismatch=0;
+    const bool ok=gh_guard::VerifyLoadedCode(module, path, &mismatch, true);
+    if (mismatch_rva) *mismatch_rva=mismatch;
+    return ok;
+#endif
 }
 }

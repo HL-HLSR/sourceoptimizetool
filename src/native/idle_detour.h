@@ -1,5 +1,6 @@
 #ifndef SGT_NATIVE_IDLE_DETOUR_H
 #define SGT_NATIVE_IDLE_DETOUR_H
+#ifdef _WIN32
 #include <windows.h>
 #include <tlhelp32.h>
 #include <stdint.h>
@@ -85,4 +86,55 @@ private:
     IdleDetour(const IdleDetour&);IdleDetour&operator=(const IdleDetour&);
 };
 }}
+#else
+#include "../sgt_posix.h"
+#include <stdint.h>
+#include <string.h>
+#include <sys/mman.h>
+namespace sgt { namespace native {
+class IdleDetour {
+public:
+    IdleDetour():target_(NULL),trampoline_(NULL),length_(0),installed_(false){}
+    // Both supported Linux GCC x86 prologues are 100% position-independent (zero relocations):
+    // - Ambient (0x4859a0, 8 bytes): push ebp; mov ebp,esp; push edi; push esi; mov esi,eax; push ebx
+    // - Style   (0x436a30, 6 bytes): push ebp; mov ebp,esp; push edi; push esi; push ebx
+    bool Prepare(void*target,void*replacement,const unsigned char*expected,unsigned length) {
+        if(target_||!target||!replacement||!expected||(length!=6&&length!=8))return false;
+        const unsigned char p6[]={0x55,0x89,0xe5,0x57,0x56,0x53};
+        const unsigned char p8[]={0x55,0x89,0xe5,0x57,0x56,0x89,0xc6,0x53};
+        if((length==6&&memcmp(expected,p6,6))||(length==8&&memcmp(expected,p8,8)))return false;
+        if(memcmp(target,expected,length))return false;
+        void* mem=mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+        if(mem==MAP_FAILED||!mem)return false;
+        trampoline_=static_cast<unsigned char*>(mem);
+        memcpy(trampoline_,expected,length);trampoline_[length]=0xe9;
+        const uint32_t back=uint32_t(reinterpret_cast<uintptr_t>(target)+length-reinterpret_cast<uintptr_t>(trampoline_+length+5));
+        memcpy(trampoline_+length+1,&back,4);
+        __builtin___clear_cache(reinterpret_cast<char*>(trampoline_),reinterpret_cast<char*>(trampoline_+length+5));
+        if(mprotect(trampoline_,4096,PROT_READ|PROT_EXEC)!=0){munmap(trampoline_,4096);trampoline_=NULL;return false;}
+        posix::InvalidateMapsCache();
+        target_=static_cast<unsigned char*>(target);length_=length;
+        memcpy(original_,expected,length);memset(patched_,0x90,length);patched_[0]=0xe9;
+        const uint32_t jump=uint32_t(reinterpret_cast<uintptr_t>(replacement)-reinterpret_cast<uintptr_t>(target)-5);
+        memcpy(patched_+1,&jump,4);return true;
+    }
+    bool InstallFrozen() {
+        if(!target_||installed_||memcmp(target_,original_,length_))return false;
+        if(!posix::ProtectPages(target_,length_,PROT_READ|PROT_WRITE|PROT_EXEC))return false;
+        memcpy(target_,patched_,length_);installed_=true;
+        __builtin___clear_cache(reinterpret_cast<char*>(target_),reinterpret_cast<char*>(target_+length_));
+        return posix::ProtectPages(target_,length_,PROT_READ|PROT_EXEC);
+    }
+    void*Original()const{return trampoline_;}
+    const unsigned char*original()const{return original_;}
+    const unsigned char*patched()const{return patched_;}
+    unsigned length()const{return length_;}
+    bool Installed()const{return installed_;}
+private:
+    unsigned char*target_,*trampoline_;unsigned length_;bool installed_;
+    unsigned char original_[9],patched_[9];
+    IdleDetour(const IdleDetour&);IdleDetour&operator=(const IdleDetour&);
+};
+}}
+#endif
 #endif

@@ -1,6 +1,13 @@
 // SDK calls and console output stay on the owner thread. The core owns I/O.
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#else
+#include "sgt_posix.h"
+#ifndef _countof
+#define _countof(a) (sizeof(a) / sizeof((a)[0]))
+#endif
+#endif
 #include "hitch_adapter.h"
 #include "hitch/hitch_profiler.h"
 #include "cdll_int.h"
@@ -48,7 +55,11 @@ static ConCommandBase* names[]={&mode,&threshold,&startCommand,&stopCommand,&mar
     ,&statusCommand
 #endif
 };
+#ifdef _WIN32
 static bool Owner() { return owner && owner==GetCurrentThreadId(); }
+#else
+static bool Owner() { return owner && owner==sgt::posix::CurrentThreadId(); }
+#endif
 static void SetMode(unsigned value) { acceptedMode=value; internal=true; mode.SetValue(static_cast<int>(value)); internal=false; }
 static void FileOpened(const char* path,const char* access) { hitch::ResourceEvent(path,access); }
 static void Unobserve() {
@@ -57,18 +68,26 @@ static void Unobserve() {
 }
 static unsigned ContextFlags(unsigned flags) {
     if (loadingPhase) flags|=SGT_TRACE_LOADING;
+#ifdef _WIN32
     DWORD pid=0; GetWindowThreadProcessId(GetForegroundWindow(),&pid);
     if (pid==GetCurrentProcessId()) flags|=SGT_TRACE_FOREGROUND;
+#else
+    flags|=SGT_TRACE_FOREGROUND;
+#endif
     return flags;
 }
-static void __cdecl Frame(unsigned flags,const char* map,int tick) {
+static void SGT_TRACE_CALL Frame(unsigned flags,const char* map,int tick) {
     if (!core || !core->IsEnabled()) return;
     if (loadingPhase==1 && !(flags&SGT_TRACE_INGAME)) loadingPhase=0;
     lastFlags=flags; lastTick=tick;
+#ifdef _WIN32
     strncpy_s(lastMap,sizeof(lastMap),map?map:"",_TRUNCATE);
+#else
+    sgt::posix::CopyTrunc(lastMap,sizeof(lastMap),map?map:"");
+#endif
     core->Frame(ContextFlags(flags),lastMap,tick);
 }
-static void __cdecl Mark(unsigned role,const char* name,const char* detail) {
+static void SGT_TRACE_CALL Mark(unsigned role,const char* name,const char* detail) {
     if (!core || !core->IsEnabled()) return;
     if (name && detail && !strcmp(name,"load.milestone") && !strcmp(detail,"client first world render")) {
         loadingPhase=0;
@@ -77,6 +96,7 @@ static void __cdecl Mark(unsigned role,const char* name,const char* detail) {
     core->Mark(role,name,detail);
 }
 static bool ResolveDirectory() {
+#ifdef _WIN32
     HMODULE module=GetModuleHandleW(L"client.dll");
     if (!module) return false;
     DWORD n=GetModuleFileNameW(module,directory,_countof(directory));
@@ -84,6 +104,14 @@ static bool ResolveDirectory() {
     wchar_t* slash=wcsrchr(directory,L'\\'); if (!slash) return false; *slash=0;
     slash=wcsrchr(directory,L'\\'); if (!slash || _wcsicmp(slash+1,L"bin")) return false; *slash=0;
     return directory[0]!=0;
+#else
+    char path[4096];
+    if (!sgt::posix::FindModuleBase("client.so",path,sizeof(path)) || !path[0]) return false;
+    char* slash=strrchr(path,'/'); if (!slash) return false; *slash=0;
+    slash=strrchr(path,'/'); if (!slash || strcasecmp(slash+1,"bin")!=0) return false; *slash=0;
+    if (!path[0]) return false;
+    return sgt::posix::Utf8ToWide(path,directory,_countof(directory)) && directory[0]!=0;
+#endif
 }
 static bool Integer(const char* text,unsigned low,unsigned high,unsigned& value) {
     if (!text || !*text) return false;
@@ -96,23 +124,43 @@ static bool Integer(const char* text,unsigned low,unsigned high,unsigned& value)
 }
 static void PrintPath(const wchar_t* path) {
     char utf8[4096];
+#ifdef _WIN32
     if (WideCharToMultiByte(CP_UTF8,0,path,-1,utf8,sizeof(utf8),NULL,NULL)) Msg("sourceoptimizetool trace: report=%s\n",utf8);
+#else
+    if (sgt::posix::WideToUtf8(path,utf8,sizeof(utf8))) Msg("sourceoptimizetool trace: report=%s\n",utf8);
+#endif
 }
 static void SnapshotMetadata(char* out,size_t capacity,unsigned level,unsigned milliseconds) {
+#ifdef _WIN32
     size_t used=static_cast<size_t>(_snprintf_s(out,capacity,_TRUNCATE,
+#else
+    int n0=snprintf(out,capacity,
+#endif
         "adapter=sourceoptimizetool-hitch-v1 engine_build=%u level=%u threshold_ms=%u\n"
         "coverage=SDK_source_scopes+qualified_existing_native_hooks+filesystem_open_events\n"
         "limits=no_GPU_or_disk_read_duration_measurement;opens_are_correlation;unobserved_time_is_unattributed\n",
-        client?client->GetEngineBuildNumber():0,level,milliseconds));
+        client?client->GetEngineBuildNumber():0,level,milliseconds);
+#ifndef _WIN32
+    size_t used=(n0>0)?static_cast<size_t>(n0):0;
+#endif
     if (used>=capacity) return;
     const char* const keys[]={"gh_optimize_load","gh_optimize_materials","gh_optimize_saveloadfreeze","gh_optimize_ambient",
         "gh_optimize_lightmaps","gh_optimize_draw","gh_optimize_restore_memory","gh_optimize_shader_reset",
         "gh_optimize_viewmodel_restore","mat_queue_mode","fps_max","sv_max_connects_sec","sv_lan"};
     for (unsigned i=0;i<_countof(keys) && used+8<capacity;++i) {
         ConVar* cv=cvar?cvar->FindVar(keys[i]):NULL;
-        char raw[96]; strncpy_s(raw,sizeof(raw),cv?cv->GetString():"unavailable",_TRUNCATE);
+        char raw[96];
+#ifdef _WIN32
+        strncpy_s(raw,sizeof(raw),cv?cv->GetString():"unavailable",_TRUNCATE);
+#else
+        sgt::posix::CopyTrunc(raw,sizeof(raw),cv?cv->GetString():"unavailable");
+#endif
         for (char* p=raw;*p;++p) if (static_cast<unsigned char>(*p)<32) *p='?';
+#ifdef _WIN32
         int n=_snprintf_s(out+used,capacity-used,_TRUNCATE,"%s=%s\n",keys[i],raw);
+#else
+        int n=snprintf(out+used,capacity-used,"%s=%s\n",keys[i],raw);
+#endif
         if (n<0) break; used+=static_cast<size_t>(n);
     }
 }
@@ -156,12 +204,21 @@ static void StatusCommand(const CCommand&) {
     if (!Owner() || !ready) return;
     hitch::Status s;
     if (!hitch::GetStatus(s)) { Msg("sourceoptimizetool trace: state busy; retry shortly\n"); return; }
+#ifdef _WIN32
     Msg("sourceoptimizetool trace: active=%u closing=%u level=%u threshold_ms=%u events=%I64u dropped=%I64u hitches=%I64u bytes=%I64u writer_error=%u filesystem_observer=%u\n",
         s.enabled,s.closing,s.level,s.threshold,s.events,s.dropped,s.hitches,s.byteCount,s.writerError,observing?1u:0u);
     Msg("sourceoptimizetool heartbeat: accepted_frame_calls=%I64u rejected_frame_calls=%I64u rejected_fp=%I64u rejected_owner=%I64u rejected_lock=%I64u (subset of dropped; heartbeat intervals never prove one presented frame)\n",
         s.frameAccepted,s.frameRejected,s.frameRejectedFp,s.frameRejectedOwner,s.frameRejectedLock);
     Msg("sourceoptimizetool writer I/O: flush_calls=%I64u flush_total_us=%I64u flush_max_us=%I64u (cumulative worker time; no gameplay attribution; closed status includes final flush)\n",
         s.writerFlushCalls,s.writerFlushTotalUs,s.writerFlushMaxUs);
+#else
+    Msg("sourceoptimizetool trace: active=%u closing=%u level=%u threshold_ms=%u events=%llu dropped=%llu hitches=%llu bytes=%llu writer_error=%u filesystem_observer=%u\n",
+        s.enabled,s.closing,s.level,s.threshold,s.events,s.dropped,s.hitches,s.byteCount,s.writerError,observing?1u:0u);
+    Msg("sourceoptimizetool heartbeat: accepted_frame_calls=%llu rejected_frame_calls=%llu rejected_fp=%llu rejected_owner=%llu rejected_lock=%llu (subset of dropped; heartbeat intervals never prove one presented frame)\n",
+        s.frameAccepted,s.frameRejected,s.frameRejectedFp,s.frameRejectedOwner,s.frameRejectedLock);
+    Msg("sourceoptimizetool writer I/O: flush_calls=%llu flush_total_us=%llu flush_max_us=%llu (cumulative worker time; no gameplay attribution; closed status includes final flush)\n",
+        s.writerFlushCalls,s.writerFlushTotalUs,s.writerFlushMaxUs);
+#endif
     PrintPath(s.path);
 }
 #endif
@@ -222,7 +279,11 @@ void HostEvent(const SGT_HostEvent* event) {
     if (!Owner() || !ready || !event || !core || !core->IsEnabled()) return;
     if (event->phase==SGT_PHASE_LEVEL_INIT) {
         loadingPhase=2;
+#ifdef _WIN32
         strncpy_s(lastMap,sizeof(lastMap),event->map_name?event->map_name:"",_TRUNCATE);
+#else
+        sgt::posix::CopyTrunc(lastMap,sizeof(lastMap),event->map_name?event->map_name:"");
+#endif
         core->Frame(ContextFlags(lastFlags),lastMap,lastTick);
         core->Mark(event->role,"host.level_init",lastMap);
     } else if (event->phase==SGT_PHASE_LEVEL_SHUTDOWN) {

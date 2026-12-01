@@ -1,6 +1,12 @@
 /* Standalone SDK-2013 x86 engine plugin. No loader-lock initialization. */
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#define SGT_EXPORT __declspec(dllexport)
+#else
+#include "sgt_posix.h"
+#include "linux_threadpool_fix.h"
+#endif
 #include "engine/iserverplugin.h"
 #include "icvar.h"
 #include "tier1/tier1.h"
@@ -24,6 +30,7 @@ namespace {
 class Runtime;
 static Runtime* runtime;
 static void BootstrapTrace(const char* step) {
+#ifdef _WIN32
     wchar_t path[32768];
     const DWORD n=GetEnvironmentVariableW(L"SGT_BOOT_TRACE",path,sizeof(path)/sizeof(path[0]));
     if (!n || n>=sizeof(path)/sizeof(path[0])) return;
@@ -32,6 +39,15 @@ static void BootstrapTrace(const char* step) {
     DWORD wrote=0;
     WriteFile(file,step,static_cast<DWORD>(strlen(step)),&wrote,NULL);
     WriteFile(file,"\r\n",2,&wrote,NULL); CloseHandle(file);
+#else
+    const char* path=getenv("SGT_BOOT_TRACE");
+    if (!path || !path[0] || !step) return;
+    int fd=open(path,O_WRONLY|O_CREAT|O_APPEND,0644);
+    if (fd<0) return;
+    (void)!write(fd,step,strlen(step));
+    (void)!write(fd,"\n",1);
+    close(fd);
+#endif
 }
 static void CanonicalChanged(IConVar*,const char*,float);
 static void AppliedChanged(IConVar*,const char*,float);
@@ -110,12 +126,22 @@ public:
     std::string saved_viewmodel;
     bool saved_viewmodel_present;
     IPlayerInfoManager* player_info;
+#ifdef _WIN32
     HANDLE ready_event;
-    DWORD owner; Host hosts[2]; SGT_HostBridge bridge;
+    DWORD owner;
+#else
+    uint32_t owner;
+#endif
+    Host hosts[2]; SGT_HostBridge bridge;
     sgt::ConfigController config; sgt::EnginePatches patches; sgt::ReconnectController reconnect;
     sgt::SoundscapeController soundscapes; LimitIO limit;
+#ifdef _WIN32
     Runtime() : attempted(false),loading(false),ready(false),paused(false),stopping(false),connected(false),registered(false),observer(false),dispatching(false),profile_adapter_ok(false),level_seen(false),memory_blocked(false),saved_profile(false),saved_viewmodel_present(false),player_info(NULL),ready_event(NULL),owner(0) { memset(&bridge,0,sizeof(bridge)); runtime=this; }
     bool Owner() const { return owner && owner==GetCurrentThreadId(); }
+#else
+    Runtime() : attempted(false),loading(false),ready(false),paused(false),stopping(false),connected(false),registered(false),observer(false),dispatching(false),profile_adapter_ok(false),level_seen(false),memory_blocked(false),saved_profile(false),saved_viewmodel_present(false),player_info(NULL),owner(0) { memset(&bridge,0,sizeof(bridge)); runtime=this; }
+    bool Owner() const { return owner && owner==sgt::posix::CurrentThreadId(); }
+#endif
     bool Usable() const { return Owner() && ready && !stopping; }
     void Print(const char* message) const {
         // Tier0 routes to the engine log as well as its console. ICvar's
@@ -193,11 +219,19 @@ public:
     }
     bool Load(CreateInterfaceFn engine_factory,CreateInterfaceFn game_factory,const SGT_API* api) {
         BootstrapTrace("Load entered");
-        if (attempted) return false; attempted=true; owner=GetCurrentThreadId(); loading=true;
+        if (attempted) return false; attempted=true;
+#ifdef _WIN32
+        owner=GetCurrentThreadId();
+#else
+        owner=sgt::posix::CurrentThreadId();
+#endif
+        loading=true;
         if (!sgt::trace_adapter::Initialize(owner)) return Fail("trace core initialization failed",api);
+#ifdef _WIN32
         wchar_t event_name[96]; _snwprintf_s(event_name,sizeof(event_name)/sizeof(event_name[0]),_TRUNCATE,L"Local\\SourceOptimizeTool.Ready.%lu",GetCurrentProcessId());
         ready_event=CreateEventW(NULL,TRUE,FALSE,event_name);
         if (ready_event) ResetEvent(ready_event);
+#endif
         if (!engine_factory || !game_factory) return Fail("engine factories unavailable",api);
         ConnectTier1Libraries(&engine_factory,1); connected=true;
         if (!g_pCVar || engine_factory(CVAR_INTERFACE_VERSION,NULL)!=g_pCVar) return Fail("ICvar004 unavailable or inconsistent",api);
@@ -246,7 +280,11 @@ public:
             const char* legacy_override=sgt::LegacyName(i)[0] ? g_pCVar->GetCommandLineValue(sgt::LegacyName(i)) : NULL;
             int archived=0;char migrated[32];
             const bool importLoad=i==SGT_SETTING_LOAD&&!canonical_override&&ArchivedLoad(archived);
+#ifdef _WIN32
             if(importLoad)_snprintf_s(migrated,sizeof(migrated),_TRUNCATE,"%d",archived);
+#else
+            if(importLoad)snprintf(migrated,sizeof(migrated),"%d",archived);
+#endif
             const std::string raw=canonical_override ? canonical_override : importLoad ? migrated : old ? old->GetString() : canonicals[i]->GetString();
             if (canonical_override && legacy_override) Print("both startup spellings set; canonical command-line value wins");
             if (canonical_override || importLoad) canonicals[i]->SetValue(raw.c_str());
@@ -254,14 +292,18 @@ public:
             config.Initialize(i,raw.c_str(),wanted,*this);
         }
         loading=false; Refresh();
+#ifdef _WIN32
         if (ready_event) SetEvent(ready_event);
+#endif
         Print("READY ABI=1 roles=client,server; owner thread initialized by plugin_load"); return true;
     }
     bool Fail(const char* why,const SGT_API* api) { BootstrapTrace(why); Print(why); Stop(true,api); return false; }
     void Stop(bool failed,const SGT_API* api=NULL) {
         if (!Owner() || stopping) return; stopping=true;
         sgt::memory_gate::SetEnabled(false);
+#ifdef _WIN32
         if (ready_event) { ResetEvent(ready_event); CloseHandle(ready_event); ready_event=NULL; }
+#endif
         sgt::trace_adapter::Shutdown();
         if (bridge.DetachProvider) bridge.DetachProvider(api ? api : Api());
         sgt::native::Stop();
@@ -269,6 +311,9 @@ public:
         paused=true;
         if (ready) {
             patches.SetLoad(false); patches.SetMaterials(false); Memory(false); reconnect.Shutdown(limit);
+#ifndef _WIN32
+            sgt::linux_threadpool::SetEnabled(false);
+#endif
             for (int h=0;h<2;++h) { soundscapes.Forget(h==0 ? SGT_HOST_CLIENT : SGT_HOST_SERVER); hosts[h].soundscape_applied=false; }
             // Profiling is the host's measurement request, not an owned engine
             // mutation. Keep its real legacy value when this addon detaches.
@@ -285,8 +330,15 @@ public:
     }
     void SetPaused(bool p) {
         if (!Usable() || paused==p) return; paused=p;
-        if (p) { patches.SetLoad(false); patches.SetMaterials(false); Memory(false); reconnect.Shutdown(limit); }
-        else { patches.SetLoad(!mode.Background()&&config.wanted(SGT_SETTING_LOAD)); patches.SetMaterials(!mode.Background()&&config.wanted(SGT_SETTING_MATERIALS)); Memory(!mode.Background()&&config.wanted(SGT_SETTING_RESTORE_MEMORY)); reconnect.SetEnabled(!mode.Background()&&config.wanted(SGT_SETTING_RECONNECT),limit); }
+        if (p) { patches.SetLoad(false); patches.SetMaterials(false); Memory(false); reconnect.Shutdown(limit);
+#ifndef _WIN32
+            sgt::linux_threadpool::SetEnabled(false);
+#endif
+        } else { patches.SetLoad(!mode.Background()&&config.wanted(SGT_SETTING_LOAD)); patches.SetMaterials(!mode.Background()&&config.wanted(SGT_SETTING_MATERIALS)); Memory(!mode.Background()&&config.wanted(SGT_SETTING_RESTORE_MEMORY)); reconnect.SetEnabled(!mode.Background()&&config.wanted(SGT_SETTING_RECONNECT),limit);
+#ifndef _WIN32
+            sgt::linux_threadpool::SetEnabled(config.wanted(SGT_SETTING_LOAD));
+#endif
+        }
         for (unsigned i=SGT_SETTING_AMBIENT;i<=SGT_SETTING_LIGHTMAPS;++i) sgt::native::Request(i,!p && config.wanted(i));
         sgt::shader_reset::SetEnabled(!p && config.wanted(SGT_SETTING_SHADER_RESET));
         for (int h=0;h<2;++h) { soundscapes.Forget(h==0 ? SGT_HOST_CLIENT : SGT_HOST_SERVER); hosts[h].soundscape_applied=false; }
@@ -339,7 +391,12 @@ public:
     void Apply(unsigned setting,bool enabled) {
         if (!ready) return; const bool base=enabled && !paused && !stopping;
         const bool use=base&&!mode.Background();
-        if (setting==SGT_SETTING_LOAD) patches.SetLoad(use);
+        if (setting==SGT_SETTING_LOAD) {
+            patches.SetLoad(use);
+#ifndef _WIN32
+            sgt::linux_threadpool::SetEnabled(base);
+#endif
+        }
         else if (setting==SGT_SETTING_MATERIALS) patches.SetMaterials(use);
         else if (setting==SGT_SETTING_RECONNECT) reconnect.SetEnabled(use,limit);
         else if (setting==SGT_SETTING_RESTORE_MEMORY) Memory(use);
@@ -403,7 +460,12 @@ public:
         if (setting==SGT_SETTING_SHADER_RESET) {
             sgt::shader_reset::Stats stats;
             if (sgt::shader_reset::GetStats(stats)) {
-                char value[32]; sprintf_s(value,sizeof(value),"%I64u",stats.completed);
+                char value[32];
+#ifdef _WIN32
+                sprintf_s(value,sizeof(value),"%I64u",stats.completed);
+#else
+                snprintf(value,sizeof(value),"%llu",static_cast<unsigned long long>(stats.completed));
+#endif
                 if (strcmp(cv_shader_reset_calls.GetString(),value)) cv_shader_reset_calls.SetValue(value);
             }
         }
@@ -412,7 +474,12 @@ public:
             if (sgt::native::GetStats(stats)) {
                 ConVar* count=setting==SGT_SETTING_AMBIENT ? &cv_ambient_reused : setting==SGT_SETTING_DRAW ? &cv_draw_changes : &cv_lightmaps_reused;
                 const unsigned long long actual=setting==SGT_SETTING_AMBIENT ? stats.ambient_reused : setting==SGT_SETTING_DRAW ? stats.draw_changes : stats.lightmap_reused;
-                char value[32]; sprintf_s(value,sizeof(value),"%I64u",actual);
+                char value[32];
+#ifdef _WIN32
+                sprintf_s(value,sizeof(value),"%I64u",actual);
+#else
+                snprintf(value,sizeof(value),"%llu",actual);
+#endif
                 if (strcmp(count->GetString(),value)) count->SetValue(value);
             }
         }
@@ -476,7 +543,11 @@ public:
         if (event->phase==SGT_PHASE_LEVEL_INIT) { level_seen=true; memory_blocked=true; }
         if (event->phase==SGT_PHASE_LEVEL_INIT && event->role==SGT_HOST_SERVER && !paused&&!mode.Background()) reconnect.LevelInit(event->dedicated!=0,event->max_clients,limit);
         if (event->role==SGT_HOST_SERVER && event->phase==SGT_PHASE_LEVEL_INIT) {
+#ifdef _WIN32
             strncpy_s(level_map,sizeof(level_map),event->map_name?event->map_name:"",_TRUNCATE);
+#else
+            sgt::posix::CopyTrunc(level_map,sizeof(level_map),event->map_name?event->map_name:"");
+#endif
             sgt::native::Background(mode.Background());sgt::native::LevelInit(event->map_name);
         }
         if (event->role==SGT_HOST_SERVER && event->phase==SGT_PHASE_LEVEL_SHUTDOWN) sgt::native::LevelShutdown();
@@ -516,6 +587,7 @@ public:
         ConVar* viewmodel=g_pCVar?g_pCVar->FindVar("gh_optimize_viewmodel_restore"):NULL;
         Msg("sourceoptimizetool viewmodel: available=%u restore_fix=%d owner=client.dll\n",viewmodel?1u:0u,viewmodel?viewmodel->GetInt():0);
         sgt::native::Stats s;
+#ifdef _WIN32
         if (sgt::native::GetStats(s)) Msg("sourceoptimizetool native: ambient calls=%I64u reused=%I64u wrong=%I64u entries=%u; lightmaps calls=%I64u reused=%I64u wrong=%I64u entries=%u bytes=%u; draw attempts=%I64u changes=%I64u ticks=%d->%d\n",
             s.ambient_calls,s.ambient_reused,s.ambient_wrong,s.ambient_entries,
             s.lightmap_calls,s.lightmap_reused,s.lightmap_wrong,s.lightmap_entries,s.lightmap_bytes,
@@ -532,6 +604,24 @@ public:
         if (sgt::shader_reset::GetStats(r)) Msg("sourceoptimizetool shader-boundary: known=%u in_frame=%u inside=%I64u outside=%I64u guard_failures=%I64u backbuffer=%dx%d config=%dx%d: %s\n",
             r.frame_state_known?1u:0u,r.in_frame?1u:0u,r.frame_inside,r.frame_outside,r.boundary_guard_failures,
             r.width,r.height,r.config_width,r.config_height,r.boundary_reason);
+#else
+        if (sgt::native::GetStats(s)) Msg("sourceoptimizetool native: ambient calls=%llu reused=%llu wrong=%llu entries=%u; lightmaps calls=%llu reused=%llu wrong=%llu entries=%u bytes=%u; draw attempts=%llu changes=%llu ticks=%d->%d\n",
+            (unsigned long long)s.ambient_calls,(unsigned long long)s.ambient_reused,(unsigned long long)s.ambient_wrong,s.ambient_entries,
+            (unsigned long long)s.lightmap_calls,(unsigned long long)s.lightmap_reused,(unsigned long long)s.lightmap_wrong,s.lightmap_entries,s.lightmap_bytes,
+            (unsigned long long)s.draw_attempts,(unsigned long long)s.draw_changes,s.last_draw_before,s.last_draw_after);
+        if (sgt::native::GetStats(s)) Msg("sourceoptimizetool ambient-fp: rejected=%llu verified=%u mxcsr=%x->%x control=%x->%x status=%x->%x material=%u renderer=%u\n",
+            (unsigned long long)s.ambient_fp_rejected,s.ambient_verified,s.ambient_pre_mxcsr,s.ambient_post_mxcsr,
+            s.ambient_pre_control,s.ambient_post_control,s.ambient_pre_status,s.ambient_post_status,
+            s.ambient_material_generation,s.ambient_renderer_generation);
+        if (sgt::native::GetStats(s)) Msg("sourceoptimizetool ambient-inputs: average=%llu styles=%llu config=%llu directions=%llu cvars=%u\n",
+            (unsigned long long)s.ambient_average_changes,(unsigned long long)s.ambient_style_changes,(unsigned long long)s.ambient_config_changes,(unsigned long long)s.ambient_direction_changes,s.ambient_cvar_changes);
+        sgt::shader_reset::Stats r;
+        if (sgt::shader_reset::GetStats(r)) Msg("sourceoptimizetool shader-reset: enabled=%u frames=%llu generation=%llu attempts=%llu completed=%llu failures=%llu material_mode=%d device=%u: %s\n",
+            r.enabled?1u:0u,(unsigned long long)r.frame_starts,(unsigned long long)r.resize_generations,(unsigned long long)r.attempts,(unsigned long long)r.completed,(unsigned long long)r.failures,r.material_thread_mode,r.device_available?1u:0u,r.reason);
+        if (sgt::shader_reset::GetStats(r)) Msg("sourceoptimizetool shader-boundary: known=%u in_frame=%u inside=%llu outside=%llu guard_failures=%llu backbuffer=%dx%d config=%dx%d: %s\n",
+            r.frame_state_known?1u:0u,r.in_frame?1u:0u,(unsigned long long)r.frame_inside,(unsigned long long)r.frame_outside,(unsigned long long)r.boundary_guard_failures,
+            r.width,r.height,r.config_width,r.config_height,r.boundary_reason);
+#endif
     }
     static const SGT_API* Api();
 };
@@ -632,8 +722,8 @@ public:
 };
 static RejectedPlugin rejected_plugin;
 }
-extern "C" __declspec(dllexport) const SGT_API* SGT_CALL SGT_GetAPI(uint32_t version) { return version==SGT_API_VERSION ? &api : NULL; }
-extern "C" __declspec(dllexport) void* CreateInterface(const char* name,int* result) {
+extern "C" SGT_EXPORT const SGT_API* SGT_CALL SGT_GetAPI(uint32_t version) { return version==SGT_API_VERSION ? &api : NULL; }
+extern "C" SGT_EXPORT void* CreateInterface(const char* name,int* result) {
     BootstrapTrace(name ? name : "NULL interface query");
     void* found=NULL;
     if (name && !strcmp(name,INTERFACEVERSION_ISERVERPLUGINCALLBACKS)) found=instance.attempted?static_cast<Plugin*>(&rejected_plugin):&plugin;

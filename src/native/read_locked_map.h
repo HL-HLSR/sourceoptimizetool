@@ -1,4 +1,5 @@
 #pragma once
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -86,3 +87,58 @@ private:
     HANDLE handle_;BY_HANDLE_FILE_INFORMATION identity_;
 };
 }
+#else
+#include "../sgt_posix.h"
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <string.h>
+#include <stdint.h>
+
+namespace gh_style {
+class ReadLockedMap {
+public:
+    ReadLockedMap():fd_(-1){memset(&identity_,0,sizeof(identity_));}
+    ~ReadLockedMap(){Close();}
+    bool Open(const char*path,const char*expectedSha256,const char*altSha256=NULL){
+        Close();if(!path||!path[0]||!expectedSha256||strlen(expectedSha256)!=64)return false;
+        fd_=open(path,O_RDONLY);if(fd_<0)return false;
+        struct stat before={},after={};char digest[65]={};
+        bool ok=fstat(fd_,&before)==0&&S_ISREG(before.st_mode)&&sgt::posix::HashFdSha256(fd_,digest)&&
+            (strcasecmp(digest,expectedSha256)==0||(altSha256&&strcasecmp(digest,altSha256)==0))&&
+            fstat(fd_,&after)==0&&Same(before,after);
+        if(!ok){Close();return false;}identity_=after;
+        if(!SamePath(path)){Close();return false;}return true;
+    }
+    bool SamePath(const char*path)const{
+        if(fd_<0||!path||!path[0])return false;
+        struct stat held={};if(fstat(fd_,&held)!=0||!Same(identity_,held))return false;
+        struct stat current={};return stat(path,&current)==0&&Same(identity_,current);
+    }
+    void Close(){if(fd_>=0)close(fd_);fd_=-1;memset(&identity_,0,sizeof(identity_));}
+    bool IsOpen()const{return fd_>=0;}
+    uint64_t Size()const{return IsOpen()?static_cast<uint64_t>(identity_.st_size):0;}
+    bool ReadAt(uint64_t offset,void*destination,size_t bytes)const{
+        const uint64_t size=Size();
+        if(!IsOpen()||offset>size||static_cast<uint64_t>(bytes)>size-offset||(bytes&&!destination))return false;
+        struct stat before={},after={};if(fstat(fd_,&before)!=0||!Same(identity_,before))return false;
+        unsigned char*out=static_cast<unsigned char*>(destination);size_t left=bytes;uint64_t pos=offset;
+        while(left){
+            ssize_t got=pread(fd_,out,left,static_cast<off_t>(pos));
+            if(got<0){if(errno==EINTR)continue;return false;}
+            if(got==0)return false;
+            out+=got;left-=static_cast<size_t>(got);pos+=static_cast<uint64_t>(got);
+        }
+        return fstat(fd_,&after)==0&&Same(identity_,after);
+    }
+private:
+    ReadLockedMap(const ReadLockedMap&);ReadLockedMap&operator=(const ReadLockedMap&);
+    static bool Same(const struct stat&a,const struct stat&b){
+        return a.st_dev==b.st_dev&&a.st_ino==b.st_ino&&a.st_size==b.st_size&&
+            a.st_mtim.tv_sec==b.st_mtim.tv_sec&&a.st_mtim.tv_nsec==b.st_mtim.tv_nsec&&
+            S_ISREG(a.st_mode)&&S_ISREG(b.st_mode);
+    }
+    int fd_;struct stat identity_;
+};
+}
+#endif

@@ -59,6 +59,7 @@ static void PatchStates() {
     }
 }
 static void Guards() {
+#ifdef _WIN32
     CHECK(sgt::GetPatchSpec(sgt::PATCH_PROGRESS).rva == 0x1AB257u);
     CHECK(sgt::GetPatchSpec(sgt::PATCH_SLEEP).rva == 0x15D48Fu);
     CHECK(sgt::GetPatchSpec(sgt::PATCH_MATERIALS).rva == 0x11B3D2u);
@@ -71,5 +72,18 @@ static void Guards() {
     pe[0xD0]=0x00; pe[0xD1]=0x00; pe[0xD2]=0x20;
     CHECK(sgt::CheckEnginePe(pe, sizeof(pe)) == sgt::GUARD_OK);
     pe[0x85]=2; CHECK(sgt::CheckEnginePe(pe, sizeof(pe)) == sgt::GUARD_PE);
+#else
+    CHECK(sgt::GetPatchSpec(sgt::PATCH_PROGRESS).rva == 0x004776E6u);
+    CHECK(sgt::GetPatchSpec(sgt::PATCH_SLEEP).rva == 0x00366B60u);
+    CHECK(sgt::GetPatchSpec(sgt::PATCH_MATERIALS).rva == 0x004B9000u);
+    const char* expected = "0b58282e63d2625b44a5b3435678f1da40fcc11ca6b0dc7b4ede4691ba857e2f";
+    CHECK(sgt::SameSha256(sgt::SupportedEngineSha256(), expected));
+    CHECK(!sgt::SameSha256(NULL, expected)); CHECK(!sgt::SameSha256("", expected));
+    unsigned char elf[64] = {0}; CHECK(sgt::CheckEnginePe(elf, sizeof(elf)) == sgt::GUARD_PE);
+    elf[0]=0x7f; elf[1]='E'; elf[2]='L'; elf[3]='F'; elf[4]=1; elf[5]=1;
+    elf[16]=3; elf[18]=3;
+    CHECK(sgt::CheckEnginePe(elf, sizeof(elf)) == sgt::GUARD_OK);
+    elf[4]=2; CHECK(sgt::CheckEnginePe(elf, sizeof(elf)) == sgt::GUARD_PE);
+#endif
 }
 int main() { PatchStates(); Guards(); printf("patch checks %d, failures %d\n", checks, failures); return failures ? EXIT_FAILURE : EXIT_SUCCESS; }

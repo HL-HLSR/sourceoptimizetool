@@ -3,6 +3,10 @@
 #include <string.h>
 #include <stdlib.h>
 #include <vector>
+#ifndef _WIN32
+#define sprintf_s(buf, fmt, ...) snprintf((buf), sizeof(buf), (fmt), __VA_ARGS__)
+#define strcpy_s(dst, src) do { strncpy((dst), (src), sizeof(dst) - 1); (dst)[sizeof(dst) - 1] = 0; } while (0)
+#endif
 static int checks, failures;
 static void Check(bool ok, const char* expression, const char* file, int line) { ++checks; if (!ok) { ++failures; printf("FAIL %s:%d: %s\n", file, line, expression); } }
 #define CHECK(x) Check(!!(x), #x, __FILE__, __LINE__)

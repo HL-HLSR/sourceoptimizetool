@@ -2,13 +2,19 @@
 #include <string.h>
 #include <stdint.h>
 #ifndef SGT_PURE_TEST
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <wincrypt.h>
 #include <tlhelp32.h>
 #include "loaded_image_guard.h"
+#else
+#include "sgt_posix.h"
+#include "loaded_image_guard.h"
+#endif
 #endif
 namespace sgt {
+#ifdef _WIN32
 /* Exact original sites from b49 GhostRecord.cpp:2563/2570 and the complete
  * materials call context from gh_fast_load_materials.h. All three now require
  * the same original PE32/file SHA guard and separate ownership tracking. */
@@ -26,20 +32,52 @@ static const PatchSpec specs[] = {
     { "restore Finish retained hash cleanup", 0x001A9A92u, 5, 0, 5,
       {0xE8,0x39,0x00,0xFA,0xFF}, {0xE8,0xD9,0x31,0x03,0x00} }
 };
+#else
+/* Exact Linux 32-bit ELF sites for Sep 29 2014 Source SDK Base 2013 SP engine.so
+ * (Depot 243734, manifest 2038873838433757169). */
+static const PatchSpec specs[] = {
+    /* Host_Loadgame_f helper: EngineVGui()->StartLoadingScreenForCommand() (vtable +0x68) */
+    { "load progress dialog", 0x004776E6u, 3, 0, 3,
+      {0xFF,0x52,0x68}, {0x90,0x90,0x90} },
+    /* CBaseServer::Shutdown: mov dword ptr [esp], 100; call Sys_Sleep -> 0 */
+    { "server shutdown sleep", 0x00366B60u, 12, 3, 1,
+      {0xC7,0x04,0x24,0x64,0x00,0x00,0x00,0xE8,0x34,0xAE,0x1F,0x00},
+      {0xC7,0x04,0x24,0x00,0x00,0x00,0x00,0xE8,0x34,0xAE,0x1F,0x00} },
+    /* CModelLoader::PurgeUnusedModels: materials->UncacheUnusedMaterials(true) -> (false) */
+    { "materials PurgeUnusedModels argument", 0x004B9000u, 17, 4, 1,
+      {0xC7,0x44,0x24,0x04,0x01,0x00,0x00,0x00,0x89,0x04,0x24,0xFF,0x92,0x08,0x01,0x00,0x00},
+      {0xC7,0x44,0x24,0x04,0x00,0x00,0x00,0x00,0x89,0x04,0x24,0xFF,0x92,0x08,0x01,0x00,0x00} },
+    /* CSaveRestore::Finish: call SaveFree(saveData) (0x478830) -> resident gate calling CUtlMemory::Purge(saveData+0x580) first */
+    { "restore Finish retained hash cleanup", 0x0047BF74u, 5, 0, 5,
+      {0xE8,0xB7,0xC8,0xFF,0xFF}, {0xE8,0x00,0x00,0x00,0x00} }
+};
+#endif
 // Configure the one exact rel32 context once, while still original at fresh
 // bootstrap. The loaded-code guard uses this complete authored context too;
 // the mutation registry does not gain an overlapping or wildcard exclusion.
 static PatchSpec memory_spec=specs[PATCH_RESTORE_HASH];
 const PatchSpec& GetPatchSpec(PatchId id) { return id==PATCH_RESTORE_HASH ? memory_spec : specs[id>=0 && id<PATCH_COUNT ? id : PATCH_PROGRESS]; }
+#ifdef _WIN32
 const char* SupportedEngineSha256() { return "8b926f2832555354ea40a73aa607762605323b119c27453e80ed1b865920de46"; }
+#else
+const char* SupportedEngineSha256() { return "0b58282e63d2625b44a5b3435678f1da40fcc11ca6b0dc7b4ede4691ba857e2f"; }
+#endif
 const char* PatchReason(PatchGuard guard) {
     switch (guard) {
     case GUARD_OK: return "guarded bytes observed";
+#ifdef _WIN32
     case GUARD_NO_MODULE: return "unavailable: engine.dll not loaded";
     case GUARD_UNREADABLE: return "unavailable: engine.dll bytes not readable";
     case GUARD_PE: return "unavailable: engine.dll is not supported x86 PE32 image";
     case GUARD_HASH_UNREADABLE: return "unavailable: engine.dll file SHA-256 unreadable";
     case GUARD_HASH_MISMATCH: return "unavailable: engine.dll file SHA-256 mismatch";
+#else
+    case GUARD_NO_MODULE: return "unavailable: engine.so not loaded";
+    case GUARD_UNREADABLE: return "unavailable: engine.so bytes not readable";
+    case GUARD_PE: return "unavailable: engine.so is not supported x86 ELF32 image";
+    case GUARD_HASH_UNREADABLE: return "unavailable: engine.so file SHA-256 unreadable";
+    case GUARD_HASH_MISMATCH: return "unavailable: engine.so file SHA-256 mismatch";
+#endif
     case GUARD_CONTEXT: return "conflict: exact patch context does not match";
     case GUARD_WRITE: return "guarded write or protection restore failed";
     case GUARD_EXECUTABLE: return "conflict: executable bytes outside the exact mutation manifest differ";
@@ -47,8 +85,11 @@ const char* PatchReason(PatchGuard guard) {
     }
 }
 static unsigned Le16(const unsigned char* p) { return unsigned(p[0]) | unsigned(p[1])<<8; }
+#ifdef _WIN32
 static unsigned Le32(const unsigned char* p) { return unsigned(p[0]) | unsigned(p[1])<<8 | unsigned(p[2])<<16 | unsigned(p[3])<<24; }
+#endif
 PatchGuard CheckEnginePe(const unsigned char* data,size_t length) {
+#ifdef _WIN32
     if (!data || length<0x40 || data[0]!='M' || data[1]!='Z') return GUARD_PE;
     const unsigned off=Le32(data+0x3C);
     if (off>length || length-off<84) return GUARD_PE;
@@ -57,6 +98,13 @@ PatchGuard CheckEnginePe(const unsigned char* data,size_t length) {
     unsigned end=0;
     for (unsigned i=0;i<PATCH_COUNT;++i) if (specs[i].rva+specs[i].length>end) end=specs[i].rva+specs[i].length;
     return Le32(nt+24+56)>=end ? GUARD_OK : GUARD_PE;
+#else
+    if (!data || length<52) return GUARD_PE;
+    if (data[0]!=0x7F || data[1]!='E' || data[2]!='L' || data[3]!='F') return GUARD_PE;
+    if (data[4]!=1 || data[5]!=1) return GUARD_PE; // ELFCLASS32, ELFDATA2LSB
+    if (Le16(data+16)!=3 || Le16(data+18)!=3) return GUARD_PE; // ET_DYN, EM_386
+    return GUARD_OK;
+#endif
 }
 bool SameSha256(const char* actual,const char* expected) {
     if (!actual || !expected) return false;
@@ -100,6 +148,7 @@ const PatchState& GuardedPatch::SetEnabled(bool enabled,PatchIO& io) {
     return state_;
 }
 #ifndef SGT_PURE_TEST
+#ifdef _WIN32
 /* Install a whole instruction only while other existing process threads are
  * suspended outside it. A second snapshot rejects newly visible threads.
  * No engine, CRT allocation, hashing or filesystem work occurs in this scope. */
@@ -229,6 +278,77 @@ static bool PrepareMemoryGate() {
     memory_spec.patched[0]=0xE8;memcpy(memory_spec.patched+1,&delta,4);
     memory_prepared=true;return true;
 }
+#else
+class RuntimePatchIO : public PatchIO {
+public:
+    RuntimePatchIO() : module_(NULL), hash_state_(0), code_state_(0) { sha_[0]=0; path_[0]=0; }
+    PatchSample Read(const PatchSpec& spec) {
+        PatchSample p; memset(&p,0,sizeof(p)); p.guard=GUARD_NO_MODULE;
+        char path[4096];
+        void* module=posix::FindModuleBase("engine.so",path,sizeof(path));
+        if (!module) return p;
+        const unsigned char* base=reinterpret_cast<const unsigned char*>(module);
+        p.guard=CheckEnginePe(base,posix::ReadableBytes(base,4096));
+        if (p.guard!=GUARD_OK) return p;
+        if (module!=module_) {
+            module_=module; hash_state_=0; code_state_=0; sha_[0]=0;
+            posix::CopyTrunc(path_,sizeof(path_),path);
+        }
+        if (!hash_state_) {
+            hash_state_=path_[0] && posix::HashFileSha256(path_,sha_) ? 1 : -1;
+        }
+        if (hash_state_<0) { p.guard=GUARD_HASH_UNREADABLE; return p; }
+        if (!posix::IsSupportedLinuxEngineSha(sha_)) { p.guard=GUARD_HASH_MISMATCH; return p; }
+        if (!code_state_) {
+            unsigned mismatch=0;
+            code_state_=CheckEngineLoadedCode(module,&mismatch) ? 1 : -1;
+        }
+        if (code_state_<0) { p.guard=GUARD_EXECUTABLE; return p; }
+        const unsigned char* site=base+spec.rva;
+        p.length=static_cast<unsigned>(posix::ReadableBytes(site,spec.length));
+        if (p.length!=spec.length) { p.guard=GUARD_UNREADABLE; return p; }
+        memcpy(p.bytes,site,p.length);
+        return p;
+    }
+    bool Write(const PatchSpec& spec,bool enabled) {
+        PatchSample before=Read(spec);
+        const unsigned char* from=enabled ? spec.original : spec.patched;
+        const unsigned char* to=enabled ? spec.patched : spec.original;
+        if (before.guard!=GUARD_OK || before.length!=spec.length || memcmp(before.bytes,from,spec.length)) return false;
+        unsigned mismatch=0;
+        if (!CheckEngineLoadedCode(module_,&mismatch)) { code_state_=-1; return false; }
+        unsigned char* context=reinterpret_cast<unsigned char*>(module_)+spec.rva;
+        unsigned char* site=context+spec.write_offset;
+        if (!posix::ProtectPages(site,spec.write_length,PROT_READ|PROT_WRITE|PROT_EXEC)) return false;
+        bool ok=memcmp(context,from,spec.length)==0;
+        if (ok) {
+            memcpy(site,to+spec.write_offset,spec.write_length);
+            __builtin___clear_cache(reinterpret_cast<char*>(site),reinterpret_cast<char*>(site+spec.write_length));
+        }
+        if (!posix::ProtectPages(site,spec.write_length,PROT_READ|PROT_EXEC)) ok=false;
+        return ok && !memcmp(context,to,spec.length);
+    }
+private:
+    void* module_; int hash_state_,code_state_; char sha_[65]; char path_[4096];
+};
+static RuntimePatchIO runtime;
+static bool memory_prepared=false,memory_attempted=false;
+static bool PrepareMemoryGate() {
+    if(memory_prepared)return true;
+    if(memory_attempted)return false;memory_attempted=true;
+    const PatchSample sample=runtime.Read(specs[PATCH_RESTORE_HASH]);
+    if(sample.guard!=GUARD_OK||sample.length!=5||memcmp(sample.bytes,specs[PATCH_RESTORE_HASH].original,5))return false;
+    unsigned char* engine=reinterpret_cast<unsigned char*>(posix::FindModuleBase("engine.so",NULL,0));
+    if(!engine)return false;
+    if(!posix::PinAddress(memory_gate::EntryPoint()))return false;
+    // original = SaveFree(saveData) @ 0x478830; optimized = CUtlMemory::Purge(saveData+0x580) @ 0x47fb50
+    if(!memory_gate::Configure(engine+0x00478830u,engine+0x0047FB50u))return false;
+    const uint32_t delta=static_cast<uint32_t>(reinterpret_cast<uintptr_t>(memory_gate::EntryPoint())-
+        (reinterpret_cast<uintptr_t>(engine)+memory_spec.rva+5));
+    memory_spec.patched[0]=0xE8;memcpy(memory_spec.patched+1,&delta,4);
+    memory_prepared=true;return true;
+}
+#endif
 EnginePatches::EnginePatches() {
     for (int i=0;i<PATCH_COUNT;++i) patches_[i]=GuardedPatch(static_cast<PatchId>(i));
 }

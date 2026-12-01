@@ -1,5 +1,6 @@
 #ifndef SGT_NATIVE_WRITABLE_RANGE_H
 #define SGT_NATIVE_WRITABLE_RANGE_H
+#ifdef _WIN32
 #include <windows.h>
 #include <stdint.h>
 namespace sgt { namespace native {
@@ -21,4 +22,12 @@ inline bool WritableRange(const void* pointer,size_t bytes) {
     return true;
 }
 }}
+#else
+#include "../sgt_posix.h"
+namespace sgt { namespace native {
+inline bool WritableRange(const void* pointer,size_t bytes) {
+    return posix::CheckRangePerms(pointer,bytes,true,false,false);
+}
+}}
+#endif
 #endif

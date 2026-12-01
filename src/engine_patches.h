@@ -11,9 +11,9 @@ enum PatchBytes { BYTES_UNKNOWN, BYTES_ORIGINAL, BYTES_PATCHED };
 struct PatchSpec {
     const char* name;
     unsigned rva, length, write_offset, write_length;
-    unsigned char original[16], patched[16];
+    unsigned char original[20], patched[20];
 };
-struct PatchSample { PatchGuard guard; unsigned length; unsigned char bytes[16]; };
+struct PatchSample { PatchGuard guard; unsigned length; unsigned char bytes[20]; };
 struct PatchState { bool available, applied, owned, foreign, conflict; PatchGuard guard; PatchBytes bytes; };
 class PatchIO {
 public:

@@ -1,5 +1,6 @@
 #ifndef SGT_SHADER_READ_LOCKED_IMAGE_H
 #define SGT_SHADER_READ_LOCKED_IMAGE_H
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -85,4 +86,57 @@ private:
     BY_HANDLE_FILE_INFORMATION identity_;
 };
 }}
+#else
+#include "../sgt_posix.h"
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <string.h>
+
+namespace sgt { namespace shader_reset {
+class ReadLockedImage {
+public:
+    ReadLockedImage() : fd_(-1) { memset(&identity_, 0, sizeof(identity_)); }
+    ~ReadLockedImage() { Close(); }
+    bool Open(const char* path, const char* sha256) {
+        Close();
+        if (!path || !path[0] || !sha256 || strlen(sha256) != 64) return false;
+        fd_ = open(path, O_RDONLY);
+        if (fd_ < 0) return false;
+        struct stat before = {}, after = {};
+        char digest[65] = {};
+        const bool ok = fstat(fd_, &before) == 0 && S_ISREG(before.st_mode) &&
+            posix::HashFdSha256(fd_, digest) && strcasecmp(digest, sha256) == 0 &&
+            fstat(fd_, &after) == 0 && Same(before, after);
+        if (!ok) { Close(); return false; }
+        identity_ = after;
+        if (!SamePath(path)) { Close(); return false; }
+        return true;
+    }
+    bool HeldIdentityMatches() const {
+        struct stat current = {};
+        return fd_ >= 0 && fstat(fd_, &current) == 0 && Same(identity_, current);
+    }
+    bool SamePath(const char* path) const {
+        if (!path || !HeldIdentityMatches()) return false;
+        struct stat current = {};
+        return stat(path, &current) == 0 && Same(identity_, current);
+    }
+    void Close() {
+        if (fd_ >= 0) close(fd_);
+        fd_ = -1; memset(&identity_, 0, sizeof(identity_));
+    }
+private:
+    ReadLockedImage(const ReadLockedImage&);
+    ReadLockedImage& operator=(const ReadLockedImage&);
+    static bool Same(const struct stat& a, const struct stat& b) {
+        return a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_size == b.st_size &&
+            a.st_mtim.tv_sec == b.st_mtim.tv_sec && a.st_mtim.tv_nsec == b.st_mtim.tv_nsec &&
+            S_ISREG(a.st_mode) && S_ISREG(b.st_mode);
+    }
+    int fd_;
+    struct stat identity_;
+};
+}}
+#endif
 #endif

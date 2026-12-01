@@ -10,7 +10,16 @@ const char* CanonicalName(unsigned setting) { return setting < SGT_SETTING_COUNT
 const char* LegacyName(unsigned setting) { return setting < SGT_SETTING_COUNT ? legacy[setting] : ""; }
 const char* SettingDefault(unsigned setting) { return setting <= SGT_SETTING_RESTORE_MEMORY ? "1" : "0"; }
 static void Copy(char* out, size_t count, const char* text) {
-    if (!count) return; strncpy_s(out, count, text ? text : "", _TRUNCATE);
+    if (!count) return;
+#ifdef _WIN32
+    strncpy_s(out, count, text ? text : "", _TRUNCATE);
+#else
+    if (!text) { out[0] = 0; return; }
+    size_t n = strlen(text);
+    if (n >= count) n = count - 1;
+    memcpy(out, text, n);
+    out[n] = 0;
+#endif
 }
 ConfigController::ConfigController() : mirroring_(false) {
     for (unsigned i=0;i<SGT_SETTING_COUNT;++i) {
