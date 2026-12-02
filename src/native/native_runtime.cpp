@@ -11,6 +11,7 @@
 #include "writable_range.h"
 #include "draw_policy.h"
 #include "idle_detour.h"
+#include "engine_path.h"
 #include "ambient_cache.h"
 #include "ambient_context_state.h"
 #include "native_fp.h"
@@ -124,7 +125,7 @@ static bool ResolveLoose(const char*relative,wchar_t resolved[MAX_PATH]) {
     if(!filesystem||!relative)return false;
     char path[MAX_PATH]={};PathTypeQuery_t kind=PATH_IS_NORMAL;
     return filesystem->RelativePathToFullPath(relative,"GAME",path,sizeof(path),FILTER_NONE,&kind)&&kind==PATH_IS_NORMAL&&
-        MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,path,-1,resolved,MAX_PATH)!=0;
+        EnginePathToWide(path,resolved,MAX_PATH);
 }
 static bool DependencyNamespace(const CatalogEntry&entry) {
     if(!filesystem||!entry.dependenciesSupported||entry.dependencyCount>16){dependencyReason="paused: catalog dependency profile unsupported";return false;}

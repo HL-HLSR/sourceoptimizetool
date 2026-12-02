@@ -28,6 +28,10 @@ cl %SGT_CFLAGS% /UNDEBUG /Isrc\native tests\native\idle_detour_tests.cpp /Foout\
 if errorlevel 1 goto error
 out\idle_detour_tests.exe
 if errorlevel 1 goto error
+cl %SGT_CFLAGS% /Isrc\native tests\native\engine_path_tests.cpp /Foout\ /Feout\engine_path_tests.exe /link /MANIFESTUAC:level=asInvoker
+if errorlevel 1 goto error
+out\engine_path_tests.exe
+if errorlevel 1 goto error
 cl %SGT_CFLAGS% tests\native\restore_memory_gate_tests.cpp src\restore_memory_gate.cpp /Foout\ /Feout\restore_memory_gate_tests.exe /link /MANIFESTUAC:level=asInvoker
 if errorlevel 1 goto error
 out\restore_memory_gate_tests.exe
