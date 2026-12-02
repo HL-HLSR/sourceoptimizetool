@@ -294,8 +294,12 @@ static RuntimePatchIO runtime;
 static bool memory_prepared=false,memory_attempted=false;
 static bool PrepareMemoryGate() {
     if(memory_prepared)return true;
-    if(memory_attempted)return false;memory_attempted=true;
+    if(memory_attempted)return false;
     const PatchSample sample=runtime.Read(specs[PATCH_RESTORE_HASH]);
+    // A read that could not be verified is not the one attempt: it is asked
+    // again at the next idle bootstrap. Every other guard is final.
+    if(sample.guard==GUARD_UNREADABLE||sample.guard==GUARD_HASH_UNREADABLE)return false;
+    memory_attempted=true;
     if(sample.guard!=GUARD_OK||sample.length!=5||memcmp(sample.bytes,specs[PATCH_RESTORE_HASH].original,5))return false;
     unsigned char* engine=reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
     if(!engine)return false;
