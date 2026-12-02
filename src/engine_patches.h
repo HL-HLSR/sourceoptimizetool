@@ -30,6 +30,22 @@ const char* SupportedEngineSha256();
 PatchGuard CheckEnginePe(const unsigned char* data, size_t length);
 bool SameSha256(const char* actual, const char* expected);
 
+/* Verdict of the whole-image code check. A check that could not run (file
+ * open, allocation) reports no difference: it refuses this one operation and
+ * is asked again. Only a located byte difference is final. */
+class CodeGate {
+public:
+    typedef bool (*Check)(void* module, unsigned* mismatch_rva);
+    explicit CodeGate(Check check) : check_(check), state_(0) {}
+    void Reset() { state_ = 0; }
+    PatchGuard Read(void* module); /* one passed check is remembered */
+    bool Write(void* module);      /* checked again before every write */
+private:
+    bool Run(void* module);
+    Check check_;
+    int state_;
+};
+
 class GuardedPatch {
 public:
     explicit GuardedPatch(PatchId id = PATCH_PROGRESS);

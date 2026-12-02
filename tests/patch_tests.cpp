@@ -58,6 +58,50 @@ static void PatchStates() {
         restore_fail.write_ok = true; retry.SetEnabled(false, restore_fail); CHECK(!retry.state().owned);
     }
 }
+/* RuntimePatchIO's order of checks around a scripted whole-image check:
+ * 0 verified, 1 could not run (file open, allocation), 2 a byte differs. */
+static int code_result; static unsigned code_checks;
+static bool ScriptedCheck(void*, unsigned* rva) { ++code_checks; *rva = code_result == 2 ? 0x1234u : 0; return code_result == 0; }
+class GatedIO : public BufferIO {
+public:
+    sgt::CodeGate code;
+    explicit GatedIO(sgt::PatchId id) : BufferIO(id), code(&ScriptedCheck) {}
+    sgt::PatchSample Read(const sgt::PatchSpec& s) {
+        sgt::PatchSample p = BufferIO::Read(s); const sgt::PatchGuard g = code.Read(NULL);
+        if (g != sgt::GUARD_OK) { memset(&p, 0, sizeof(p)); p.guard = g; }
+        return p;
+    }
+    bool Write(const sgt::PatchSpec& s, bool enabled) { return Read(s).guard == sgt::GUARD_OK && code.Write(NULL) && BufferIO::Write(s, enabled); }
+};
+static void CodeVerdicts() {
+    const sgt::PatchId id = sgt::PATCH_PROGRESS;
+    {   /* The first check cannot run: unavailable, not a conflict; asked again, then applied. */
+        GatedIO io(id); sgt::GuardedPatch patch(id); code_result = 1; patch.SetEnabled(true, io);
+        CHECK(!patch.state().available); CHECK(!patch.state().conflict); CHECK(patch.state().guard == sgt::GUARD_UNREADABLE); CHECK(io.writes == 0);
+        code_result = 0; CHECK(patch.SetEnabled(true, io).owned); CHECK(patch.state().applied); CHECK(io.writes == 1);
+    }
+    {   /* The check before a write cannot run: this write is refused, ownership stays, the next call works. */
+        GatedIO io(id); sgt::GuardedPatch patch(id); code_result = 0; patch.SetEnabled(true, io);
+        code_result = 1; patch.SetEnabled(false, io);
+        CHECK(patch.state().owned); CHECK(patch.state().applied); CHECK(patch.state().guard == sgt::GUARD_WRITE); CHECK(io.writes == 1);
+        CHECK(patch.Refresh(io).owned); CHECK(patch.state().guard == sgt::GUARD_OK);
+        code_result = 0; patch.SetEnabled(false, io);
+        CHECK(!patch.state().applied); CHECK(!patch.state().owned); CHECK(patch.state().guard == sgt::GUARD_OK); CHECK(io.writes == 2);
+        code_result = 1; patch.SetEnabled(true, io);
+        CHECK(!patch.state().applied); CHECK(patch.state().guard == sgt::GUARD_WRITE); CHECK(io.writes == 2);
+        code_result = 0; CHECK(patch.SetEnabled(true, io).owned); CHECK(io.writes == 3);
+    }
+    {   /* A located byte difference is final: never asked or written again, even if the check would pass. */
+        GatedIO io(id); sgt::GuardedPatch patch(id); code_result = 0; patch.SetEnabled(true, io);
+        code_result = 2; patch.SetEnabled(false, io);
+        CHECK(patch.state().conflict); CHECK(!patch.state().available); CHECK(io.writes == 1);
+        code_result = 0; const unsigned asked = code_checks; patch.SetEnabled(false, io); patch.SetEnabled(true, io);
+        CHECK(patch.state().guard == sgt::GUARD_EXECUTABLE); CHECK(patch.state().conflict); CHECK(io.writes == 1); CHECK(code_checks == asked);
+        GatedIO first(id); sgt::GuardedPatch blocked(id); code_result = 2; blocked.SetEnabled(true, first);
+        code_result = 0; blocked.SetEnabled(true, first);
+        CHECK(blocked.state().guard == sgt::GUARD_EXECUTABLE); CHECK(first.writes == 0);
+    }
+}
 static void Guards() {
 #ifdef _WIN32
     CHECK(sgt::GetPatchSpec(sgt::PATCH_PROGRESS).rva == 0x1AB257u);
@@ -86,4 +130,4 @@ static void Guards() {
     elf[4]=2; CHECK(sgt::CheckEnginePe(elf, sizeof(elf)) == sgt::GUARD_PE);
 #endif
 }
-int main() { PatchStates(); Guards(); printf("patch checks %d, failures %d\n", checks, failures); return failures ? EXIT_FAILURE : EXIT_SUCCESS; }
+int main() { PatchStates(); CodeVerdicts(); Guards(); printf("patch checks %d, failures %d\n", checks, failures); return failures ? EXIT_FAILURE : EXIT_SUCCESS; }

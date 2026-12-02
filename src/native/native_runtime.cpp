@@ -465,6 +465,29 @@ static bool StyleInstall() {
     styleReason=styleInstalled?"paused: CPU lightmap cache awaits catalogued map/redownload":"unavailable: exact CPU lightmap bootstrap/manifest refused";
     return styleInstalled;
 }
+static bool enginePending=false;
+static CodeGate engineCode(&CheckEngineLoadedCode);
+// The first whole-image check may be unable to run (file open, allocation).
+// That is not a verdict: it is asked again at each request before the first
+// level, the only time the hooks can still be installed. A located byte
+// difference is final.
+static void VerifyEngine() {
+    if(!enginePending||everLevel)return;
+    const PatchGuard guard=engineCode.Read(engine);
+    if(guard!=GUARD_OK){
+        engineReason=guard==GUARD_EXECUTABLE?"conflict: engine code outside composed exact manifest":"unavailable: engine code could not be verified yet";return;
+    }
+    enginePending=false;engineKnown=true;
+    HMODULE materialModule=GetModuleHandleW(L"materialsystem.dll");
+    CreateInterfaceFn materialFactory=materialModule?reinterpret_cast<CreateInterfaceFn>(GetProcAddress(materialModule,"CreateInterface")):NULL;
+    hardware=materialFactory?static_cast<IMaterialSystemHardwareConfig*>(materialFactory(MATERIALSYSTEM_HARDWARECONFIG_INTERFACE_VERSION,NULL)):NULL;
+    unsigned char setter[11]={0x03,0x05,0,0,0,0,0xa3,0,0,0,0};
+    const uintptr_t tick=reinterpret_cast<uintptr_t>(engine+0x6125f8),deadline=reinterpret_cast<uintptr_t>(engine+0x587478);
+    memcpy(setter+2,&tick,4);memcpy(setter+7,&deadline,4);
+    drawReady=Readable(engine+0xb960f,sizeof(setter))&&!memcmp(engine+0xb960f,setter,sizeof(setter))&&Writable(engine+0x587478,4);
+    engineReason="exact engine SHA/PE/composed executable manifest verified";
+    InterlockedExchange(&active,1);
+}
 void Initialize(void*engine_client,void*engine_server,void*cvar_interface,void*material_interface,void*filesystem_interface) {
     (void)engine_server;if(initialized)return;initialized=true;owner=GetCurrentThreadId();
     client=static_cast<IVEngineClient*>(engine_client);cvar=static_cast<ICvar*>(cvar_interface);
@@ -481,20 +504,11 @@ void Initialize(void*engine_client,void*engine_server,void*cvar_interface,void*m
     if(!Readable(engine+0x588450,0x400)){engineReason="unavailable: native style data bounds refused";return;}
     if(!Readable(engine+0x588e84,4)){engineReason="unavailable: native lightmap pointer bounds refused";return;}
     if(!lockedEngine.Open(path,SupportedEngineSha256())){engineReason="unavailable: native exact engine SHA-256 refused";return;}
-    engineKnown=true;if(!CheckEngine()){engineKnown=false;return;}
-    HMODULE materialModule=GetModuleHandleW(L"materialsystem.dll");
-    CreateInterfaceFn materialFactory=materialModule?reinterpret_cast<CreateInterfaceFn>(GetProcAddress(materialModule,"CreateInterface")):NULL;
-    hardware=materialFactory?static_cast<IMaterialSystemHardwareConfig*>(materialFactory(MATERIALSYSTEM_HARDWARECONFIG_INTERFACE_VERSION,NULL)):NULL;
-    unsigned char setter[11]={0x03,0x05,0,0,0,0,0xa3,0,0,0,0};
-    const uintptr_t tick=reinterpret_cast<uintptr_t>(engine+0x6125f8),deadline=reinterpret_cast<uintptr_t>(engine+0x587478);
-    memcpy(setter+2,&tick,4);memcpy(setter+7,&deadline,4);
-    drawReady=Readable(engine+0xb960f,sizeof(setter))&&!memcmp(engine+0xb960f,setter,sizeof(setter))&&Writable(engine+0x587478,4);
-    engineReason="exact engine SHA/PE/composed executable manifest verified";
-    InterlockedExchange(&active,1);
+    enginePending=true;VerifyEngine();
 }
 void Request(unsigned setting,bool enabled) {
     if(!Owner()||stopped||setting>=SGT_SETTING_COUNT)return;
-    requested[setting]=enabled;
+    requested[setting]=enabled;VerifyEngine();
     if(setting==SGT_SETTING_DRAW){
         if(!enabled){drawArm.Cancel();drawReason="disabled: restore draw deadline requested off";}
         else if(!engineKnown||!drawReady)drawReason="unavailable: exact draw setter context refused";

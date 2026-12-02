@@ -115,6 +115,17 @@ bool SameSha256(const char* actual,const char* expected) {
     }
     return !actual[64] && !expected[64];
 }
+bool CodeGate::Run(void* module) {
+    unsigned mismatch=0;
+    if (check_(module,&mismatch)) { state_=1; return true; }
+    if (mismatch) state_=-1;
+    return false;
+}
+PatchGuard CodeGate::Read(void* module) {
+    if (!state_) Run(module);
+    return state_>0 ? GUARD_OK : state_<0 ? GUARD_EXECUTABLE : GUARD_UNREADABLE;
+}
+bool CodeGate::Write(void* module) { return state_>0 && Run(module); }
 GuardedPatch::GuardedPatch(PatchId id) : id_(id) {
     memset(&state_,0,sizeof(state_)); state_.guard=GUARD_NO_MODULE;
 }
@@ -220,21 +231,20 @@ static bool HashFile(const wchar_t* path,char out[65]) {
 }
 class RuntimePatchIO : public PatchIO {
 public:
-    RuntimePatchIO() : module_(NULL), hash_state_(0), code_state_(0) { sha_[0]=0; }
+    RuntimePatchIO() : module_(NULL), hash_state_(0), code_(&CheckEngineLoadedCode) { sha_[0]=0; }
     PatchSample Read(const PatchSpec& spec) {
         PatchSample p; memset(&p,0,sizeof(p)); p.guard=GUARD_NO_MODULE;
         HMODULE module=GetModuleHandleW(L"engine.dll"); if (!module) return p;
         const unsigned char* base=reinterpret_cast<const unsigned char*>(module);
         p.guard=CheckEnginePe(base,Readable(base,4096)); if (p.guard!=GUARD_OK) return p;
-        if (module!=module_) { module_=module; hash_state_=0; code_state_=0; sha_[0]=0; }
-        if (!hash_state_) {
+        if (module!=module_) { module_=module; hash_state_=0; code_.Reset(); sha_[0]=0; }
+        if (!hash_state_) { // a file that cannot be read now is hashed again at the next read
             wchar_t path[32768]; const DWORD n=GetModuleFileNameW(module,path,sizeof(path)/sizeof(path[0]));
-            hash_state_=n && n<sizeof(path)/sizeof(path[0]) && HashFile(path,sha_) ? 1 : -1;
+            hash_state_=n && n<sizeof(path)/sizeof(path[0]) && HashFile(path,sha_) ? 1 : 0;
         }
-        if (hash_state_<0) { p.guard=GUARD_HASH_UNREADABLE; return p; }
+        if (!hash_state_) { p.guard=GUARD_HASH_UNREADABLE; return p; }
         if (!SameSha256(sha_,SupportedEngineSha256())) { p.guard=GUARD_HASH_MISMATCH; return p; }
-        if (!code_state_) { unsigned mismatch=0; code_state_=CheckEngineLoadedCode(module,&mismatch) ? 1 : -1; }
-        if (code_state_<0) { p.guard=GUARD_EXECUTABLE; return p; }
+        p.guard=code_.Read(module); if (p.guard!=GUARD_OK) return p;
         const unsigned char* site=base+spec.rva;
         p.length=static_cast<unsigned>(Readable(site,spec.length));
         if (p.length!=spec.length) { p.guard=GUARD_UNREADABLE; return p; }
@@ -245,8 +255,7 @@ public:
         const unsigned char* from=enabled ? spec.original : spec.patched;
         const unsigned char* to=enabled ? spec.patched : spec.original;
         if (before.guard!=GUARD_OK || before.length!=spec.length || memcmp(before.bytes,from,spec.length)) return false;
-        unsigned mismatch=0;
-        if (!CheckEngineLoadedCode(module_,&mismatch)) { code_state_=-1; return false; }
+        if (!code_.Write(module_)) return false;
         unsigned char* context=reinterpret_cast<unsigned char*>(module_)+spec.rva;
         unsigned char* site=context+spec.write_offset; DWORD protection,ignored;
         ThreadWriteScope quiescence(context,spec.length,spec.write_length>1);
@@ -258,7 +267,7 @@ public:
         return ok && !memcmp(context,to,spec.length);
     }
 private:
-    HMODULE module_; int hash_state_,code_state_; char sha_[65];
+    HMODULE module_; int hash_state_; CodeGate code_; char sha_[65];
 };
 static RuntimePatchIO runtime;
 static bool memory_prepared=false,memory_attempted=false;
