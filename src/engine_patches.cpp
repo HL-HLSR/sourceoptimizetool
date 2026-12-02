@@ -165,11 +165,23 @@ const PatchState& GuardedPatch::SetEnabled(bool enabled,PatchIO& io) {
  * No engine, CRT allocation, hashing or filesystem work occurs in this scope. */
 class ThreadWriteScope {
 public:
-    ThreadWriteScope(const void* site,unsigned length,bool required) : count_(0),ok_(false) {
-        if (!required) { ok_=true; return; }
+    /* A thread that exits or appears between the snapshots, or stands inside
+     * the site, refuses one attempt only: every thread is resumed first and
+     * the freeze is tried again. */
+    ThreadWriteScope(const void* site,unsigned length,bool required) : count_(0),ok_(!required) {
+        for (unsigned attempt=0;!ok_ && attempt<3;++attempt) {
+            if (attempt) Sleep(1);
+            ok_=Freeze(site,length);
+            if (!ok_) Release();
+        }
+    }
+    ~ThreadWriteScope() { Release(); }
+    bool ok() const { return ok_; }
+private:
+    bool Freeze(const void* site,unsigned length) {
         const DWORD process=GetCurrentProcessId(),self=GetCurrentThreadId();
         HANDLE snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0);
-        if (snapshot==INVALID_HANDLE_VALUE) return;
+        if (snapshot==INVALID_HANDLE_VALUE) return false;
         THREADENTRY32 entry; memset(&entry,0,sizeof(entry)); entry.dwSize=sizeof(entry);
         bool ok=Thread32First(snapshot,&entry)!=FALSE;
         if (ok) do {
@@ -184,8 +196,8 @@ public:
         } while (Thread32Next(snapshot,&entry));
         if (ok && GetLastError()!=ERROR_NO_MORE_FILES) ok=false;
         CloseHandle(snapshot);
-        if (!ok) return;
-        snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0); if (snapshot==INVALID_HANDLE_VALUE) return;
+        if (!ok) return false;
+        snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0); if (snapshot==INVALID_HANDLE_VALUE) return false;
         memset(&entry,0,sizeof(entry)); entry.dwSize=sizeof(entry);
         ok=Thread32First(snapshot,&entry)!=FALSE;
         if (ok) do {
@@ -194,11 +206,9 @@ public:
             if (i==count_) { ok=false; break; }
         } while (Thread32Next(snapshot,&entry));
         if (ok && GetLastError()!=ERROR_NO_MORE_FILES) ok=false;
-        CloseHandle(snapshot); ok_=ok;
+        CloseHandle(snapshot); return ok;
     }
-    ~ThreadWriteScope() { while (count_) { --count_; ResumeThread(handles_[count_]); CloseHandle(handles_[count_]); } }
-    bool ok() const { return ok_; }
-private:
+    void Release() { while (count_) { --count_; ResumeThread(handles_[count_]); CloseHandle(handles_[count_]); } }
     HANDLE handles_[256]; DWORD ids_[256]; unsigned count_; bool ok_;
     ThreadWriteScope(const ThreadWriteScope&); ThreadWriteScope& operator=(const ThreadWriteScope&);
 };

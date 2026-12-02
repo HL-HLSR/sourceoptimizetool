@@ -11,9 +11,23 @@ namespace sgt { namespace native {
 // reject newly visible workers; this is not a general hotpatch transaction.
 class IdleThreadFreeze {
 public:
-    IdleThreadFreeze(const void* target,unsigned length):count_(0),okay_(false) {
+    // A thread that exits or appears between the snapshots, or stands inside
+    // the target, refuses one attempt only: every thread is resumed first and
+    // the freeze is tried again.
+    IdleThreadFreeze(const void* target,unsigned length):count_(0),attempts_(0),okay_(false) {
+        while(!okay_&&attempts_<3){
+            if(attempts_++)Sleep(1);
+            okay_=Freeze(target,length);
+            if(!okay_)Release();
+        }
+    }
+    ~IdleThreadFreeze(){Release();}
+    bool okay()const{return okay_;}
+    unsigned attempts()const{return attempts_;}
+private:
+    bool Freeze(const void* target,unsigned length) {
         HANDLE snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0);
-        if (snapshot==INVALID_HANDLE_VALUE) return;
+        if (snapshot==INVALID_HANDLE_VALUE) return false;
         THREADENTRY32 t={};t.dwSize=sizeof(t);
         bool ok=Thread32First(snapshot,&t)!=FALSE;
         if(ok)do {
@@ -28,8 +42,8 @@ public:
             if(!GetThreadContext(thread,&c)||(c.Eip>=at&&c.Eip-at<length)){ok=false;break;}
         }while(Thread32Next(snapshot,&t));
         if(ok&&GetLastError()!=ERROR_NO_MORE_FILES)ok=false;
-        CloseHandle(snapshot);if(!ok)return;
-        snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0);if(snapshot==INVALID_HANDLE_VALUE)return;
+        CloseHandle(snapshot);if(!ok)return false;
+        snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0);if(snapshot==INVALID_HANDLE_VALUE)return false;
         memset(&t,0,sizeof(t));t.dwSize=sizeof(t);ok=Thread32First(snapshot,&t)!=FALSE;
         if(ok)do {
             if(t.th32OwnerProcessID!=GetCurrentProcessId()||t.th32ThreadID==GetCurrentThreadId())continue;
@@ -37,12 +51,10 @@ public:
             if(i==count_){ok=false;break;}
         }while(Thread32Next(snapshot,&t));
         if(ok&&GetLastError()!=ERROR_NO_MORE_FILES)ok=false;
-        CloseHandle(snapshot);okay_=ok;
+        CloseHandle(snapshot);return ok;
     }
-    ~IdleThreadFreeze(){while(count_){--count_;ResumeThread(handles_[count_]);CloseHandle(handles_[count_]);}}
-    bool okay()const{return okay_;}
-private:
-    HANDLE handles_[256];DWORD ids_[256];unsigned count_;bool okay_;
+    void Release(){while(count_){--count_;ResumeThread(handles_[count_]);CloseHandle(handles_[count_]);}}
+    HANDLE handles_[256];DWORD ids_[256];unsigned count_,attempts_;bool okay_;
     IdleThreadFreeze(const IdleThreadFreeze&);IdleThreadFreeze&operator=(const IdleThreadFreeze&);
 };
 class IdleDetour {
@@ -79,6 +91,7 @@ public:
     const unsigned char*original()const{return original_;}
     const unsigned char*patched()const{return patched_;}
     unsigned length()const{return length_;}
+    bool Prepared()const{return target_!=NULL;}
     bool Installed()const{return installed_;}
 private:
     unsigned char*target_,*trampoline_;unsigned length_;bool installed_;

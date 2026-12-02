@@ -24,8 +24,11 @@ int main(){
     Check(reinterpret_cast<Function>(p8)()==41&&reinterpret_cast<Function>(p9)()==41,"decoded synthetic originals execute exact absolute operands");
     sgt::native::IdleDetour bad;unsigned char wrong[9]={0};
     Check(!bad.Prepare(p8,reinterpret_cast<void*>(&Replacement8),wrong,8),"wrong prologue refused before any target write");
+    Check(!bad.Prepared(),"refused prologue leaves the detour unprepared");
     sgt::native::IdleDetour d8,d9;
-    Check(d8.Prepare(p8,reinterpret_cast<void*>(&Replacement8),p8,8)&&!d8.Installed(),"8 byte trampoline prepared before any code mutation");
+    Check(d8.Prepare(p8,reinterpret_cast<void*>(&Replacement8),p8,8)&&d8.Prepared()&&!d8.Installed(),"8 byte trampoline prepared before any code mutation");
+    Check(!d8.Prepare(p8,reinterpret_cast<void*>(&Replacement8),p8,8)&&d8.Prepared()&&!d8.Installed()&&reinterpret_cast<Function>(p8)()==41,
+        "prepared detour stays reusable for a later install attempt");
     original8=reinterpret_cast<Function>(d8.Original());
     Check(original8&&original8()==41,"original trampoline callable before branch publication");
     bool installed=false;{sgt::native::IdleThreadFreeze freeze(p8,8);installed=freeze.okay()&&d8.InstallFrozen();}
@@ -42,8 +45,8 @@ int main(){
     if(!VirtualProtect(spin,4096,PAGE_EXECUTE_READ,&old)||!FlushInstructionCache(GetCurrentProcess(),spin,4096))return 4;
     volatile LONG done=0;HANDLE worker=CreateThread(NULL,0,reinterpret_cast<LPTHREAD_START_ROUTINE>(spin),const_cast<LONG*>(&done),0,NULL);
     if(!worker)return 5;
-    Sleep(10);bool blocked=false;{sgt::native::IdleThreadFreeze freeze(spin,9);blocked=!freeze.okay();}
-    Check(blocked,"worker EIP in final prologue instruction refuses write");
+    Sleep(10);bool blocked=false;{sgt::native::IdleThreadFreeze freeze(spin,9);blocked=!freeze.okay()&&freeze.attempts()==3;}
+    Check(blocked,"worker EIP in final prologue instruction refuses write after three attempts");
     InterlockedExchange(&done,1);Check(WaitForSingleObject(worker,1000)==WAIT_OBJECT_0,"refused freeze resumes worker for clean exit");CloseHandle(worker);
     printf("RESULT failures=%d\n",failures);return failures?1:0;
 }

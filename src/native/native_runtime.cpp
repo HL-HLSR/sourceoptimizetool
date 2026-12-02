@@ -417,7 +417,9 @@ public:virtual void ColorPrint(const Color&,const char*t){Console(t);}virtual vo
 static Display display;static bool displayInstalled=false;
 static bool Install(IdleDetour&detour,unsigned rva,void*replacement,const unsigned char*expected,unsigned length,void**original) {
     if(!FreshMenu()||!CheckEngine()||!Pin())return false;
-    if(!detour.Prepare(engine+rva,replacement,expected,length))return false;
+    // A detour prepared by an earlier refused attempt is reused: same target,
+    // replacement and trampoline. InstallFrozen compares the original bytes again.
+    if(!detour.Prepared()&&!detour.Prepare(engine+rva,replacement,expected,length))return false;
     *original=detour.Original(); // visible before a branch to our hook can exist
     if(!RegisterOwnedEngineMutation(engine,rva,length,detour.original(),detour.patched(),&detour))return false;
     bool okay=false;
