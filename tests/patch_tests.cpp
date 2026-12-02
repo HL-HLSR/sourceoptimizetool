@@ -101,6 +101,19 @@ static void CodeVerdicts() {
         code_result = 0; blocked.SetEnabled(true, first);
         CHECK(blocked.state().guard == sgt::GUARD_EXECUTABLE); CHECK(first.writes == 0);
     }
+    {   /* A first check that never runs is asked kAttempts times, then stays unreadable without asking or writing. */
+        GatedIO io(id); sgt::GuardedPatch patch(id); code_result = 1; const unsigned before = code_checks;
+        for (unsigned i = 0; i < 3 * sgt::CodeGate::kAttempts; ++i) patch.Refresh(io);
+        CHECK(code_checks - before == sgt::CodeGate::kAttempts);
+        CHECK(patch.state().guard == sgt::GUARD_UNREADABLE); CHECK(!patch.state().conflict);
+        code_result = 0; patch.SetEnabled(true, io);
+        CHECK(code_checks - before == sgt::CodeGate::kAttempts); CHECK(!patch.state().available); CHECK(io.writes == 0);
+        /* The cap is for the first check only: after one pass, a write check that cannot run is still asked every time. */
+        GatedIO owned(id); sgt::GuardedPatch kept(id); kept.SetEnabled(true, owned);
+        code_result = 1; for (unsigned i = 0; i < 2 * sgt::CodeGate::kAttempts; ++i) kept.SetEnabled(false, owned);
+        CHECK(kept.state().owned); CHECK(owned.writes == 1);
+        code_result = 0; kept.SetEnabled(false, owned); CHECK(!kept.state().applied); CHECK(owned.writes == 2);
+    }
 }
 static void Guards() {
 #ifdef _WIN32

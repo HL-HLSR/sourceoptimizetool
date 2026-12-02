@@ -32,18 +32,22 @@ bool SameSha256(const char* actual, const char* expected);
 
 /* Verdict of the whole-image code check. A check that could not run (file
  * open, allocation) reports no difference: it refuses this one operation and
- * is asked again. Only a located byte difference is final. */
+ * is asked again. Only a located byte difference is final. A first check that
+ * never runs is asked kAttempts times, then stays unreadable. */
 class CodeGate {
 public:
     typedef bool (*Check)(void* module, unsigned* mismatch_rva);
-    explicit CodeGate(Check check) : check_(check), state_(0) {}
-    void Reset() { state_ = 0; }
+    static const unsigned kAttempts = 8;
+    explicit CodeGate(Check check) : check_(check), state_(0), attempts_(0) {}
+    void Reset() { state_ = 0; attempts_ = 0; }
+    PatchGuard Guard() const;      /* verdict so far, no check */
     PatchGuard Read(void* module); /* one passed check is remembered */
     bool Write(void* module);      /* checked again before every write */
 private:
     bool Run(void* module);
     Check check_;
     int state_;
+    unsigned attempts_;
 };
 
 class GuardedPatch {

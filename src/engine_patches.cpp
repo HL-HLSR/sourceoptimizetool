@@ -121,9 +121,10 @@ bool CodeGate::Run(void* module) {
     if (mismatch) state_=-1;
     return false;
 }
+PatchGuard CodeGate::Guard() const { return state_>0 ? GUARD_OK : state_<0 ? GUARD_EXECUTABLE : GUARD_UNREADABLE; }
 PatchGuard CodeGate::Read(void* module) {
-    if (!state_) Run(module);
-    return state_>0 ? GUARD_OK : state_<0 ? GUARD_EXECUTABLE : GUARD_UNREADABLE;
+    if (!state_ && attempts_<kAttempts) { ++attempts_; Run(module); }
+    return Guard();
 }
 bool CodeGate::Write(void* module) { return state_>0 && Run(module); }
 GuardedPatch::GuardedPatch(PatchId id) : id_(id) {
@@ -241,20 +242,25 @@ static bool HashFile(const wchar_t* path,char out[65]) {
 }
 class RuntimePatchIO : public PatchIO {
 public:
-    RuntimePatchIO() : module_(NULL), hash_state_(0), code_(&CheckEngineLoadedCode) { sha_[0]=0; }
+    RuntimePatchIO() : module_(NULL), hash_state_(0), hash_attempts_(0), asked_(false), last_(0), code_(&CheckEngineLoadedCode) { sha_[0]=0; }
     PatchSample Read(const PatchSpec& spec) {
         PatchSample p; memset(&p,0,sizeof(p)); p.guard=GUARD_NO_MODULE;
         HMODULE module=GetModuleHandleW(L"engine.dll"); if (!module) return p;
         const unsigned char* base=reinterpret_cast<const unsigned char*>(module);
         p.guard=CheckEnginePe(base,Readable(base,4096)); if (p.guard!=GUARD_OK) return p;
-        if (module!=module_) { module_=module; hash_state_=0; code_.Reset(); sha_[0]=0; }
-        if (!hash_state_) { // a file that cannot be read now is hashed again at the next read
+        if (module!=module_) { module_=module; hash_state_=0; hash_attempts_=0; asked_=false; code_.Reset(); sha_[0]=0; }
+        /* File hash or code check not passed yet: it is asked again, but at most
+         * once a second and CodeGate::kAttempts times each. One transition is a
+         * burst of reads; without the pause the first burst would use every attempt. */
+        const bool due=(!hash_state_ || code_.Guard()==GUARD_UNREADABLE) && Due();
+        if (!hash_state_ && due && hash_attempts_<CodeGate::kAttempts) {
+            ++hash_attempts_;
             wchar_t path[32768]; const DWORD n=GetModuleFileNameW(module,path,sizeof(path)/sizeof(path[0]));
             hash_state_=n && n<sizeof(path)/sizeof(path[0]) && HashFile(path,sha_) ? 1 : 0;
         }
         if (!hash_state_) { p.guard=GUARD_HASH_UNREADABLE; return p; }
         if (!SameSha256(sha_,SupportedEngineSha256())) { p.guard=GUARD_HASH_MISMATCH; return p; }
-        p.guard=code_.Read(module); if (p.guard!=GUARD_OK) return p;
+        p.guard=due ? code_.Read(module) : code_.Guard(); if (p.guard!=GUARD_OK) return p;
         const unsigned char* site=base+spec.rva;
         p.length=static_cast<unsigned>(Readable(site,spec.length));
         if (p.length!=spec.length) { p.guard=GUARD_UNREADABLE; return p; }
@@ -277,7 +283,12 @@ public:
         return ok && !memcmp(context,to,spec.length);
     }
 private:
-    HMODULE module_; int hash_state_; CodeGate code_; char sha_[65];
+    bool Due() {
+        const DWORD now=GetTickCount();
+        if (asked_ && now-last_<1000) return false;
+        asked_=true; last_=now; return true;
+    }
+    HMODULE module_; int hash_state_; unsigned hash_attempts_; bool asked_; DWORD last_; CodeGate code_; char sha_[65];
 };
 static RuntimePatchIO runtime;
 static bool memory_prepared=false,memory_attempted=false;
