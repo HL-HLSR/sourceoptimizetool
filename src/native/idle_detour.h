@@ -32,10 +32,18 @@ private:
         bool ok=Thread32First(snapshot,&t)!=FALSE;
         if(ok)do {
             if(t.th32OwnerProcessID!=GetCurrentProcessId()||t.th32ThreadID==GetCurrentThreadId())continue;
-            if(count_==256){ok=false;break;}
-            HANDLE thread=OpenThread(THREAD_SUSPEND_RESUME|THREAD_GET_CONTEXT|THREAD_QUERY_INFORMATION,FALSE,t.th32ThreadID);
-            if(!thread){ok=false;break;}
-            if(SuspendThread(thread)==DWORD(-1)){CloseHandle(thread);ok=false;break;}
+            if(count_==512){ok=false;break;}
+            HANDLE thread=OpenThread(THREAD_SUSPEND_RESUME|THREAD_GET_CONTEXT|THREAD_QUERY_INFORMATION|SYNCHRONIZE,FALSE,t.th32ThreadID);
+            if(!thread){
+                if(GetLastError()==ERROR_INVALID_PARAMETER)continue;
+                ok=false;break;
+            }
+            if(SuspendThread(thread)==DWORD(-1)){
+                const bool exited=WaitForSingleObject(thread,0)==WAIT_OBJECT_0;
+                CloseHandle(thread);
+                if(exited)continue;
+                ok=false;break;
+            }
             handles_[count_]=thread;ids_[count_++]=t.th32ThreadID;
             CONTEXT c={};c.ContextFlags=CONTEXT_CONTROL;
             const uintptr_t at=reinterpret_cast<uintptr_t>(target);
@@ -54,7 +62,7 @@ private:
         CloseHandle(snapshot);return ok;
     }
     void Release(){while(count_){--count_;ResumeThread(handles_[count_]);CloseHandle(handles_[count_]);}}
-    HANDLE handles_[256];DWORD ids_[256];unsigned count_,attempts_;bool okay_;
+    HANDLE handles_[512];DWORD ids_[512];unsigned count_,attempts_;bool okay_;
     IdleThreadFreeze(const IdleThreadFreeze&);IdleThreadFreeze&operator=(const IdleThreadFreeze&);
 };
 class IdleDetour {

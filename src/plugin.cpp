@@ -206,16 +206,23 @@ public:
     void MirrorAll() {
         for (unsigned i=0;i<SGT_SETTING_COUNT;++i) MirrorRequested(i,config.raw(i).c_str());
     }
-    bool ArchivedLoad(int& value) const {
+    bool ReadConfigText(std::string& data) const {
         IFileSystem* fs=static_cast<IFileSystem*>(hosts[0].reg.filesystem);
         if(!fs)return false;
         FileHandle_t file=fs->Open("cfg/config.cfg","rb","MOD");if(file==FILESYSTEM_INVALID_HANDLE)return false;
         const unsigned bytes=fs->Size(file);
         if(!bytes||bytes>256u*1024u){fs->Close(file);return false;}
-        std::string data(bytes,'\0');const int got=fs->Read(&data[0],bytes,file);fs->Close(file);
-        if(got!=(int)bytes)return false;
-        if(GhArchived::Integer(data.data(),data.size(),"gh_optimize_load",value))return true;
-        return GhArchived::Integer(data.data(),data.size(),"gh_fast_load",value);
+        data.assign(bytes,'\0');const int got=fs->Read(&data[0],bytes,file);fs->Close(file);
+        return got==(int)bytes;
+    }
+    static bool ArchivedSetting(const std::string& data,unsigned setting,int& value) {
+        if(data.empty()||setting>=SGT_SETTING_COUNT||setting==SGT_SETTING_PROFILE)return false;
+        const char* canonical=sgt::CanonicalName(setting);
+        if(canonical[0]&&GhArchived::Integer(data.data(),data.size(),canonical,value))return true;
+        if(setting==SGT_SETTING_LOAD&&GhArchived::Integer(data.data(),data.size(),"gh_fast_load",value))return true;
+        const char* legacy=sgt::LegacyName(setting);
+        if(legacy[0]&&legacy[0]!='_'&&GhArchived::Integer(data.data(),data.size(),legacy,value))return true;
+        return false;
     }
     bool Load(CreateInterfaceFn engine_factory,CreateInterfaceFn game_factory,const SGT_API* api) {
         BootstrapTrace("Load entered");
@@ -275,20 +282,22 @@ public:
         level_map[0]=0;
         sgt::shader_reset::Initialize(hosts[0].reg.engine_client,hosts[0].reg.material_system);
         sgt::trace_adapter::Ready(hosts[0].reg.engine_client,hosts[0].reg.filesystem,g_pCVar);
+        std::string archived_cfg;
+        ReadConfigText(archived_cfg);
         for (unsigned i=0;i<SGT_SETTING_COUNT;++i) {
             ConVar* old=Legacy(i); const char* canonical_override=g_pCVar->GetCommandLineValue(sgt::CanonicalName(i));
             const char* legacy_override=sgt::LegacyName(i)[0] ? g_pCVar->GetCommandLineValue(sgt::LegacyName(i)) : NULL;
             int archived=0;char migrated[32];
-            const bool importLoad=i==SGT_SETTING_LOAD&&!canonical_override&&ArchivedLoad(archived);
+            const bool importArchived=!canonical_override&&!legacy_override&&ArchivedSetting(archived_cfg,i,archived);
 #ifdef _WIN32
-            if(importLoad)_snprintf_s(migrated,sizeof(migrated),_TRUNCATE,"%d",archived);
+            if(importArchived)_snprintf_s(migrated,sizeof(migrated),_TRUNCATE,"%d",archived);
 #else
-            if(importLoad)snprintf(migrated,sizeof(migrated),"%d",archived);
+            if(importArchived)snprintf(migrated,sizeof(migrated),"%d",archived);
 #endif
-            const std::string raw=canonical_override ? canonical_override : importLoad ? migrated : old ? old->GetString() : canonicals[i]->GetString();
+            const std::string raw=canonical_override ? canonical_override : importArchived ? migrated : old ? old->GetString() : canonicals[i]->GetString();
             if (canonical_override && legacy_override) Print("both startup spellings set; canonical command-line value wins");
-            if (canonical_override || importLoad) canonicals[i]->SetValue(raw.c_str());
-            const bool wanted=(canonical_override || importLoad) ? canonicals[i]->GetBool() : old ? old->GetBool() : canonicals[i]->GetBool();
+            if (canonical_override || importArchived) canonicals[i]->SetValue(raw.c_str());
+            const bool wanted=(canonical_override || importArchived) ? canonicals[i]->GetBool() : old ? old->GetBool() : canonicals[i]->GetBool();
             config.Initialize(i,raw.c_str(),wanted,*this);
         }
         loading=false; Refresh();

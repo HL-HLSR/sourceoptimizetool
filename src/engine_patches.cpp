@@ -170,8 +170,8 @@ public:
      * the site, refuses one attempt only: every thread is resumed first and
      * the freeze is tried again. */
     ThreadWriteScope(const void* site,unsigned length,bool required) : count_(0),ok_(!required) {
-        for (unsigned attempt=0;!ok_ && attempt<3;++attempt) {
-            if (attempt) Sleep(1);
+        for (unsigned attempt=0;!ok_ && attempt<16;++attempt) {
+            if (attempt) Sleep(2);
             ok_=Freeze(site,length);
             if (!ok_) Release();
         }
@@ -188,9 +188,17 @@ private:
         if (ok) do {
             if (entry.th32OwnerProcessID!=process || entry.th32ThreadID==self) continue;
             if (count_>=sizeof(handles_)/sizeof(handles_[0])) { ok=false; break; }
-            HANDLE thread=OpenThread(THREAD_SUSPEND_RESUME|THREAD_GET_CONTEXT|THREAD_QUERY_INFORMATION,FALSE,entry.th32ThreadID);
-            if (!thread) { ok=false; break; }
-            if (SuspendThread(thread)==static_cast<DWORD>(-1)) { CloseHandle(thread); ok=false; break; }
+            HANDLE thread=OpenThread(THREAD_SUSPEND_RESUME|THREAD_GET_CONTEXT|THREAD_QUERY_INFORMATION|SYNCHRONIZE,FALSE,entry.th32ThreadID);
+            if (!thread) {
+                if (GetLastError()==ERROR_INVALID_PARAMETER) continue;
+                ok=false; break;
+            }
+            if (SuspendThread(thread)==static_cast<DWORD>(-1)) {
+                const bool exited=WaitForSingleObject(thread,0)==WAIT_OBJECT_0;
+                CloseHandle(thread);
+                if (exited) continue;
+                ok=false; break;
+            }
             handles_[count_]=thread; ids_[count_++]=entry.th32ThreadID;
             CONTEXT context; memset(&context,0,sizeof(context)); context.ContextFlags=CONTEXT_CONTROL;
             if (!GetThreadContext(thread,&context) || (context.Eip>=reinterpret_cast<DWORD>(site) && context.Eip-reinterpret_cast<DWORD>(site)<length)) { ok=false; break; }
@@ -210,7 +218,7 @@ private:
         CloseHandle(snapshot); return ok;
     }
     void Release() { while (count_) { --count_; ResumeThread(handles_[count_]); CloseHandle(handles_[count_]); } }
-    HANDLE handles_[256]; DWORD ids_[256]; unsigned count_; bool ok_;
+    HANDLE handles_[512]; DWORD ids_[512]; unsigned count_; bool ok_;
     ThreadWriteScope(const ThreadWriteScope&); ThreadWriteScope& operator=(const ThreadWriteScope&);
 };
 static size_t Readable(const void* address,size_t maximum) {
