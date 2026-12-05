@@ -20,7 +20,7 @@ fi
 mkdir -p out
 
 COMMON_CXXFLAGS=(
-    -m32 -O2 -msse2 -fno-omit-frame-pointer -fPIC -fpermissive
+    -m32 -O2 -msse2 -mstackrealign -fno-omit-frame-pointer -fPIC -fpermissive
     -D_GLIBCXX_USE_CXX11_ABI=0
     -DPOSIX -DLINUX -D_LINUX -DGNUC -DNO_MALLOC_OVERRIDE -DNDEBUG
     -D__cdecl=

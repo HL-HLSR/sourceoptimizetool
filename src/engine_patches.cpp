@@ -315,7 +315,7 @@ static bool PrepareMemoryGate() {
 #else
 class RuntimePatchIO : public PatchIO {
 public:
-    RuntimePatchIO() : module_(NULL), hash_state_(0), code_state_(0) { sha_[0]=0; path_[0]=0; }
+    RuntimePatchIO() : module_(NULL), hash_state_(0), hash_attempts_(0), asked_(false), last_ns_(0), code_(&CheckEngineLoadedCode) { sha_[0]=0; }
     PatchSample Read(const PatchSpec& spec) {
         PatchSample p; memset(&p,0,sizeof(p)); p.guard=GUARD_NO_MODULE;
         char path[4096];
@@ -325,19 +325,19 @@ public:
         p.guard=CheckEnginePe(base,posix::ReadableBytes(base,4096));
         if (p.guard!=GUARD_OK) return p;
         if (module!=module_) {
-            module_=module; hash_state_=0; code_state_=0; sha_[0]=0;
-            posix::CopyTrunc(path_,sizeof(path_),path);
+            module_=module; hash_state_=0; hash_attempts_=0; asked_=false; code_.Reset(); sha_[0]=0;
         }
-        if (!hash_state_) {
-            hash_state_=path_[0] && posix::HashFileSha256(path_,sha_) ? 1 : -1;
+        /* File hash or code check not passed yet: ask again at most once a
+         * second and CodeGate::kAttempts times each, matching Windows. */
+        const bool due=(!hash_state_ || code_.Guard()==GUARD_UNREADABLE) && Due();
+        if (!hash_state_ && due && hash_attempts_<CodeGate::kAttempts) {
+            ++hash_attempts_;
+            hash_state_=path[0] && posix::HashFileSha256(path,sha_) ? 1 : 0;
         }
-        if (hash_state_<0) { p.guard=GUARD_HASH_UNREADABLE; return p; }
+        if (!hash_state_) { p.guard=GUARD_HASH_UNREADABLE; return p; }
         if (!posix::IsSupportedLinuxEngineSha(sha_)) { p.guard=GUARD_HASH_MISMATCH; return p; }
-        if (!code_state_) {
-            unsigned mismatch=0;
-            code_state_=CheckEngineLoadedCode(module,&mismatch) ? 1 : -1;
-        }
-        if (code_state_<0) { p.guard=GUARD_EXECUTABLE; return p; }
+        p.guard=due ? code_.Read(module) : code_.Guard();
+        if (p.guard!=GUARD_OK) return p;
         const unsigned char* site=base+spec.rva;
         p.length=static_cast<unsigned>(posix::ReadableBytes(site,spec.length));
         if (p.length!=spec.length) { p.guard=GUARD_UNREADABLE; return p; }
@@ -349,8 +349,7 @@ public:
         const unsigned char* from=enabled ? spec.original : spec.patched;
         const unsigned char* to=enabled ? spec.patched : spec.original;
         if (before.guard!=GUARD_OK || before.length!=spec.length || memcmp(before.bytes,from,spec.length)) return false;
-        unsigned mismatch=0;
-        if (!CheckEngineLoadedCode(module_,&mismatch)) { code_state_=-1; return false; }
+        if (!code_.Write(module_)) return false;
         unsigned char* context=reinterpret_cast<unsigned char*>(module_)+spec.rva;
         unsigned char* site=context+spec.write_offset;
         if (!posix::ProtectPages(site,spec.write_length,PROT_READ|PROT_WRITE|PROT_EXEC)) return false;
@@ -363,14 +362,23 @@ public:
         return ok && !memcmp(context,to,spec.length);
     }
 private:
-    void* module_; int hash_state_,code_state_; char sha_[65]; char path_[4096];
+    bool Due() {
+        const uint64_t now=posix::MonotonicNs();
+        if (asked_ && now-last_ns_<1000000000ULL) return false;
+        asked_=true; last_ns_=now; return true;
+    }
+    void* module_; int hash_state_; unsigned hash_attempts_; bool asked_; uint64_t last_ns_; CodeGate code_; char sha_[65];
 };
 static RuntimePatchIO runtime;
 static bool memory_prepared=false,memory_attempted=false;
 static bool PrepareMemoryGate() {
     if(memory_prepared)return true;
-    if(memory_attempted)return false;memory_attempted=true;
+    if(memory_attempted)return false;
     const PatchSample sample=runtime.Read(specs[PATCH_RESTORE_HASH]);
+    // A read that could not be verified is not the one attempt: it is asked
+    // again at the next idle bootstrap. Every other guard is final.
+    if(sample.guard==GUARD_UNREADABLE||sample.guard==GUARD_HASH_UNREADABLE)return false;
+    memory_attempted=true;
     if(sample.guard!=GUARD_OK||sample.length!=5||memcmp(sample.bytes,specs[PATCH_RESTORE_HASH].original,5))return false;
     unsigned char* engine=reinterpret_cast<unsigned char*>(posix::FindModuleBase("engine.so",NULL,0));
     if(!engine)return false;

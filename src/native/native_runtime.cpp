@@ -1166,7 +1166,9 @@ static bool displayInstalled = false;
 
 static bool Install(IdleDetour& detour, unsigned rva, void* replacement, const unsigned char* expected, unsigned length, void** original) {
     if (!FreshMenu() || !CheckEngine() || !Pin()) return false;
-    if (!detour.Prepare(engine + rva, replacement, expected, length)) return false;
+    // A detour prepared by an earlier refused attempt is reused: same target,
+    // replacement and trampoline. InstallFrozen compares the original bytes again.
+    if (!detour.Prepared() && !detour.Prepare(engine + rva, replacement, expected, length)) return false;
     *original = detour.Original();
     if (!RegisterOwnedEngineMutation(engine, rva, length, detour.original(), detour.patched(), &detour)) return false;
     const bool okay = detour.InstallFrozen();
@@ -1222,6 +1224,31 @@ static bool StyleInstall() {
     return styleInstalled;
 }
 
+static bool enginePending = false;
+static CodeGate engineCode(&CheckEngineLoadedCode);
+static void VerifyEngine() {
+    if (!enginePending || everLevel) return;
+    const PatchGuard guard = engineCode.Read(engine);
+    if (guard != GUARD_OK) {
+        engineReason = guard == GUARD_EXECUTABLE
+            ? "conflict: engine code outside composed exact manifest"
+            : "unavailable: engine code could not be verified yet";
+        return;
+    }
+    enginePending = false; engineKnown = true;
+    CreateInterfaceFn materialFactory = ModuleFactory("materialsystem.so");
+    hardware = materialFactory ? static_cast<IMaterialSystemHardwareConfig*>(materialFactory(MATERIALSYSTEM_HARDWARECONFIG_INTERFACE_VERSION, NULL)) : NULL;
+    unsigned char setter[11] = { 0x03, 0x05, 0, 0, 0, 0, 0xa3, 0, 0, 0, 0 };
+    const uint32_t tick = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(engine + kHostTickRva));
+    const uint32_t deadline = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(engine + kDrawDeadlineRva));
+    memcpy(setter + 2, &tick, 4); memcpy(setter + 7, &deadline, 4);
+    drawReady = Readable(engine + kDrawSetterRva, sizeof(setter)) &&
+        !memcmp(engine + kDrawSetterRva, setter, sizeof(setter)) &&
+        Writable(engine + kDrawDeadlineRva, 4);
+    engineReason = "exact Linux engine SHA/ELF32/composed executable manifest verified";
+    __sync_lock_test_and_set(&active, 1);
+}
+
 void Initialize(void* engine_client, void* engine_server, void* cvar_interface, void* material_interface, void* filesystem_interface) {
     (void)engine_server;
     if (initialized) return;
@@ -1244,23 +1271,11 @@ void Initialize(void* engine_client, void* engine_server, void* cvar_interface, 
     if (!lockedEngine.Open(path, posix::LinuxEngineShaExecstackCleared(), posix::LinuxEngineShaPristine())) {
         engineReason = "unavailable: native exact engine SHA-256 refused"; return;
     }
-    engineKnown = true;
-    if (!CheckEngine()) { engineKnown = false; return; }
-    CreateInterfaceFn materialFactory = ModuleFactory("materialsystem.so");
-    hardware = materialFactory ? static_cast<IMaterialSystemHardwareConfig*>(materialFactory(MATERIALSYSTEM_HARDWARECONFIG_INTERFACE_VERSION, NULL)) : NULL;
-    unsigned char setter[11] = { 0x03, 0x05, 0, 0, 0, 0, 0xa3, 0, 0, 0, 0 };
-    const uint32_t tick = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(engine + kHostTickRva));
-    const uint32_t deadline = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(engine + kDrawDeadlineRva));
-    memcpy(setter + 2, &tick, 4); memcpy(setter + 7, &deadline, 4);
-    drawReady = Readable(engine + kDrawSetterRva, sizeof(setter)) &&
-        !memcmp(engine + kDrawSetterRva, setter, sizeof(setter)) &&
-        Writable(engine + kDrawDeadlineRva, 4);
-    engineReason = "exact Linux engine SHA/ELF32/composed executable manifest verified";
-    __sync_lock_test_and_set(&active, 1);
+    enginePending = true; VerifyEngine();
 }
 void Request(unsigned setting, bool enabled) {
     if (!Owner() || stopped || setting >= SGT_SETTING_COUNT) return;
-    requested[setting] = enabled;
+    requested[setting] = enabled; VerifyEngine();
     if (setting == SGT_SETTING_DRAW) {
         if (!enabled) { drawArm.Cancel(); drawReason = "disabled: restore draw deadline requested off"; }
         else if (!engineKnown || !drawReady) drawReason = "unavailable: exact draw setter context refused";
@@ -1395,7 +1410,7 @@ void GameFrame(bool simulating) {
 }
 void LevelShutdown() {
     if (!Owner() || stopped) return;
-    drawArm.Cancel(); redownload = false; mapKnown = false; worldKnown = false; worldProfileVerified = false;
+    drawArm.Cancel(); redownload = false; mapKnown = false; worldKnown = false; worldProfileVerified = false; numericIdentityPending = true;
     mapBinding.Suspend(); lightingBase = sourceBase = NULL; surfaces = lightingBytes = 0; activationClients = 0;
 }
 void Stop() {

@@ -513,6 +513,7 @@ inline bool HashFdSha256(int fd, char out[65], uint64_t* outSize = NULL) {
         ino_t ino;
         off_t size;
         struct timespec mtim;
+        struct timespec ctim;
         char hex[65];
         bool valid;
     };
@@ -527,7 +528,8 @@ inline bool HashFdSha256(int fd, char out[65], uint64_t* outSize = NULL) {
         for (unsigned i = 0; i < 16; ++i) {
             const ShaCacheEntry& e = cache.entries[i];
             if (e.valid && e.dev == st.st_dev && e.ino == st.st_ino && e.size == st.st_size &&
-                e.mtim.tv_sec == st.st_mtim.tv_sec && e.mtim.tv_nsec == st.st_mtim.tv_nsec) {
+                e.mtim.tv_sec == st.st_mtim.tv_sec && e.mtim.tv_nsec == st.st_mtim.tv_nsec &&
+                e.ctim.tv_sec == st.st_ctim.tv_sec && e.ctim.tv_nsec == st.st_ctim.tv_nsec) {
                 memcpy(out, e.hex, 65);
                 if (outSize) *outSize = static_cast<uint64_t>(e.size);
                 pthread_mutex_unlock(&cache.mu);
@@ -556,13 +558,16 @@ inline bool HashFdSha256(int fd, char out[65], uint64_t* outSize = NULL) {
         struct stat stAfter = {};
         if (fstat(fd, &stAfter) == 0 && stAfter.st_dev == st.st_dev && stAfter.st_ino == st.st_ino &&
             stAfter.st_size == st.st_size && stAfter.st_mtim.tv_sec == st.st_mtim.tv_sec &&
-            stAfter.st_mtim.tv_nsec == st.st_mtim.tv_nsec) {
+            stAfter.st_mtim.tv_nsec == st.st_mtim.tv_nsec &&
+            stAfter.st_ctim.tv_sec == st.st_ctim.tv_sec &&
+            stAfter.st_ctim.tv_nsec == st.st_ctim.tv_nsec) {
             pthread_mutex_lock(&cache.mu);
             ShaCacheEntry& e = cache.entries[cache.next++ & 15u];
             e.dev = st.st_dev;
             e.ino = st.st_ino;
             e.size = st.st_size;
             e.mtim = st.st_mtim;
+            e.ctim = st.st_ctim;
             memcpy(e.hex, out, 65);
             e.valid = true;
             pthread_mutex_unlock(&cache.mu);

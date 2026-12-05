@@ -143,14 +143,16 @@ inline unsigned FastWaitJobReply(void* jobThread, unsigned timeout) {
 inline void InitializeOnce() {
     State& s = GetState();
     if (s.initialized) return;
-    s.initialized = true;
+    bool transientError = false;
 
     // 1. Validate libtier0.so
     char tier0Path[4096] = {};
     void* tier0Mod = posix::FindModuleBase("libtier0.so", tier0Path, sizeof(tier0Path));
     if (tier0Mod && tier0Path[0]) {
         char sha[65] = {};
-        if (posix::HashFileSha256(tier0Path, sha) && strcasecmp(sha, kTier0Sha256) == 0) {
+        if (!posix::HashFileSha256(tier0Path, sha)) {
+            transientError = true;
+        } else if (strcasecmp(sha, kTier0Sha256) == 0) {
             unsigned char* base = static_cast<unsigned char*>(tier0Mod);
             if (posix::AddressInModule(base, base + kTier0WaitRva, sizeof(kTier0WaitOrig)) &&
                 memcmp(base + kTier0WaitRva, kTier0WaitOrig, sizeof(kTier0WaitOrig)) == 0) {
@@ -170,7 +172,9 @@ inline void InitializeOnce() {
     void* vstdMod = posix::FindModuleBase("libvstdlib.so", vstdPath, sizeof(vstdPath));
     if (vstdMod && vstdPath[0] && s.origCallWorker && s.origWaitForReply && s.eventSet && s.eventReset) {
         char sha[65] = {};
-        if (posix::HashFileSha256(vstdPath, sha) && strcasecmp(sha, kVstdlibSha256) == 0) {
+        if (!posix::HashFileSha256(vstdPath, sha)) {
+            transientError = true;
+        } else if (strcasecmp(sha, kVstdlibSha256) == 0) {
             unsigned char* base = static_cast<unsigned char*>(vstdMod);
             bool allOk = true;
             for (unsigned i = 0; i < 5; ++i) {
@@ -197,6 +201,9 @@ inline void InitializeOnce() {
             }
         }
     }
+    if (!transientError) {
+        s.initialized = true;
+    }
 }
 
 inline void SetEnabled(bool enabled) {
@@ -222,26 +229,42 @@ inline void SetEnabled(bool enabled) {
         if (enabled && !posix::PinAddress(reinterpret_cast<const void*>(&FastCallJobWorker))) {
             return;
         }
-        bool ok = true;
+        int32_t fromRels[5] = {};
+        int32_t toRels[5] = {};
         for (unsigned i = 0; i < 5; ++i) {
             unsigned char* site = s.vstdlibBase + kVstdlibSites[i];
-            int32_t newRel = s.origRel[i];
-            if (enabled) {
-                const uintptr_t target = kVstdlibIsWait[i]
-                    ? reinterpret_cast<uintptr_t>(&FastWaitJobReply)
-                    : reinterpret_cast<uintptr_t>(&FastCallJobWorker);
-                newRel = static_cast<int32_t>(target - reinterpret_cast<uintptr_t>(site + 5));
+            const uintptr_t hookTarget = kVstdlibIsWait[i]
+                ? reinterpret_cast<uintptr_t>(&FastWaitJobReply)
+                : reinterpret_cast<uintptr_t>(&FastCallJobWorker);
+            const int32_t hookRel = static_cast<int32_t>(hookTarget - reinterpret_cast<uintptr_t>(site + 5));
+            fromRels[i] = enabled ? s.origRel[i] : hookRel;
+            toRels[i] = enabled ? hookRel : s.origRel[i];
+            if (site[0] != 0xe8 || memcmp(site + 1, &fromRels[i], 4) != 0) {
+                return;
             }
+        }
+        unsigned written = 0;
+        for (unsigned i = 0; i < 5; ++i) {
+            unsigned char* site = s.vstdlibBase + kVstdlibSites[i];
             if (!posix::ProtectPages(site + 1, 4, PROT_READ | PROT_WRITE | PROT_EXEC)) {
-                ok = false;
                 break;
             }
-            memcpy(site + 1, &newRel, 4);
+            memcpy(site + 1, &toRels[i], 4);
             __builtin___clear_cache(reinterpret_cast<char*>(site + 1), reinterpret_cast<char*>(site + 5));
             posix::ProtectPages(site + 1, 4, PROT_READ | PROT_EXEC);
+            ++written;
         }
-        if (ok) {
+        if (written == 5) {
             s.vstdlibPatched = enabled;
+        } else {
+            for (unsigned j = 0; j < written; ++j) {
+                unsigned char* site = s.vstdlibBase + kVstdlibSites[j];
+                if (posix::ProtectPages(site + 1, 4, PROT_READ | PROT_WRITE | PROT_EXEC)) {
+                    memcpy(site + 1, &fromRels[j], 4);
+                    __builtin___clear_cache(reinterpret_cast<char*>(site + 1), reinterpret_cast<char*>(site + 5));
+                    posix::ProtectPages(site + 1, 4, PROT_READ | PROT_EXEC);
+                }
+            }
         }
     }
 }

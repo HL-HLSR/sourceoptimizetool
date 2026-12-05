@@ -142,6 +142,7 @@ public:
     const unsigned char*original()const{return original_;}
     const unsigned char*patched()const{return patched_;}
     unsigned length()const{return length_;}
+    bool Prepared()const{return target_!=NULL;}
     bool Installed()const{return installed_;}
 private:
     unsigned char*target_,*trampoline_;unsigned length_;bool installed_;
