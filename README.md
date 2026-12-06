@@ -1,6 +1,6 @@
 <div align="center">
 
-# ⚡ <a href="https://github.com/prolert/">prolert</a><a href="https://github.com/prolert/sourceoptimizetool">/sourceoptimizetool</a> 🛠️
+# ⚡ <a href="https://github.com/prolert/sourceoptimizetool">SourceOptimizeTool</a> 🛠️
 
 **Faster saves and loads for Ghosting Mod: Renewed, and a profiler for freezes.**
 
@@ -17,6 +17,16 @@ A plugin for [Ghosting Mod: Renewed](https://github.com/prolert/Ghosting-Mod-Ren
 >
 > ### SUPPORTED ENGINE ONLY
 > The engine patches are applied only when the engine file matches a build the plugin knows. On any other engine the game takes its original path, and the plugin changes nothing.
+
+
+The plugin was made for Ghosting Mod: Renewed. Half-Life 2 itself and its older builds are planned.
+
+| Game | Engine | Supported |
+|---|---|:---:|
+| Ghosting Mod: Renewed (Windows, Linux) | Source SDK 2013 | ✅ |
+| Half-Life 2 (Steam, latest) | Source SDK 2013 / SteamPipe | ❌ planned |
+| Half-Life 2 New Engine (5135) | Source 2007 / Orange Box | ❌ planned |
+| Half-Life 2 Old Engine (4104, 3420, 2707) | Source 2006 | ❌ planned |
 
 ## ℹ️What the plugin does
 

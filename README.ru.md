@@ -1,6 +1,6 @@
 <div align="center">
 
-# ⚡ <a href="https://github.com/prolert/">prolert</a><a href="https://github.com/prolert/sourceoptimizetool">/sourceoptimizetool</a> 🛠️
+# ⚡ <a href="https://github.com/prolert/sourceoptimizetool">SourceOptimizeTool</a> 🛠️
 
 **Быстрые сохранения и загрузки для Ghosting Mod: Renewed и профилировщик фризов.**
 
@@ -17,6 +17,16 @@
 >
 > ### ТОЛЬКО ПОДДЕРЖИВАЕМЫЙ ДВИЖОК
 > Патчи движка ставятся, только если файл движка совпадает со сборкой, которую плагин знает. На любом другом движке игра идёт своим обычным путём, и плагин ничего не меняет.
+
+
+Плагин сделан под Ghosting Mod: Renewed. Сама Half-Life 2 и её старые сборки в планах.
+
+| Игра | Движок | Поддержка |
+|---|---|:---:|
+| Ghosting Mod: Renewed (Windows, Linux) | Source SDK 2013 | ✅ |
+| Half-Life 2 (Steam, последняя) | Source SDK 2013 / SteamPipe | ❌ в планах |
+| Half-Life 2 New Engine (5135) | Source 2007 / Orange Box | ❌ в планах |
+| Half-Life 2 Old Engine (4104, 3420, 2707) | Source 2006 | ❌ в планах |
 
 ## ℹ️Что делает плагин
 
