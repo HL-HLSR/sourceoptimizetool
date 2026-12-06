@@ -1,0 +1,40 @@
+name: "🐛 Bug report"
+description: Something in the plugin works wrong
+labels: ["bug"]
+body:
+  - type: checkboxes
+    attributes:
+      label: Checklist
+      options:
+        - label: I use the latest official build of Ghosting Mod Renewed
+          required: true
+        - label: I read the "Common questions and problems" section of the README
+          required: true
+  - type: textarea
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what you got
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Game version
+      description: The output of gh_version
+    validations:
+      required: true
+  - type: dropdown
+    attributes:
+      label: System
+      options:
+        - Windows
+        - Linux
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Settings
+      description: Which gh_optimize_* settings are on. Does the problem stay with gh_optimize_all 0?
+  - type: textarea
+    attributes:
+      label: Trace report
+      description: Attach the sgt-trace-*.txt file if the problem is a freeze

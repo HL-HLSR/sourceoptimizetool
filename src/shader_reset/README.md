@@ -7,7 +7,7 @@ Later combined-root integration QA observed actual HDR Enabled, serial mode 0,
 FRAME_START outside the material frame, one completed deferred cleanup after
 resize, and a subsequent successful restore/quit. This extends the component's
 earlier offline-only evidence; it does not establish an HDR image-quality fix.
-See the final combined `docs/RESULT_RU.md`. The default remains OFF.
+The default remains OFF.
 
 The only repair candidate is the public
 `IMaterialSystem::UncacheUnusedMaterials(true)`. No reload fallback is installed.

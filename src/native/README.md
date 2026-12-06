@@ -10,7 +10,7 @@ original cleanup, enabled selects full cleanup. Its register/flags/FP state
 is preserved and the callsite bytes remain identical during live toggles.
 Background, pause and stop select the original route. Resident installation
 is reported separately from enabled routing. See ../restore_memory_gate.*,
-../../tests/native/restore_memory_gate_tests.cpp and ../../docs/LIVE_PROFILE_RU.md.
+and ../../tests/native/restore_memory_gate_tests.cpp.
 The existing ambient/lightmap installation restrictions below still apply.
 
 ## Background scope (2026-10-31)

@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Discord
+    url: https://discord.com/invite/8Np6brWBuz
+    about: Questions and help
+  - name: Security problem
+    url: https://github.com/prolert/sourceoptimizetool/blob/main/SECURITY.md
+    about: Do not report these in a public issue
