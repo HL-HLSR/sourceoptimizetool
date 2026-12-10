@@ -1,10 +1,10 @@
 <div align="center">
 
-# ⚡ <a href="https://github.com/prolert/sourceoptimizetool">SourceOptimizeTool</a> 🛠️
+# ⚡ <a href="https://github.com/HL-HLSR/sourceoptimizetool">SourceOptimizeTool</a> 🛠️
 
 **Faster saves and loads for Ghosting Mod: Renewed, and a profiler for freezes.**
 
-A plugin for [Ghosting Mod: Renewed](https://github.com/prolert/Ghosting-Mod-Renewed), Windows x86 and Linux.
+A plugin for [Ghosting Mod: Renewed](https://github.com/HL-HLSR/Ghosting-Mod-Renewed), Windows x86 and Linux.
 
 <sub>Русский: [README.ru.md](README.ru.md)</sub>
 
@@ -39,7 +39,7 @@ Texture and shadow quality, the FPS cap, physics, `host_timescale` and the tickr
 
 ## ⚙️Installation
 
-1. Install [Ghosting Mod: Renewed](https://github.com/prolert/Ghosting-Mod-Renewed#️installation). The plugin is already in it
+1. Install [Ghosting Mod: Renewed](https://github.com/HL-HLSR/Ghosting-Mod-Renewed#️installation). The plugin is already in it
     * Windows: `ghostingmod/bin/sourceoptimizetool.dll`
     * Linux: `sourceoptimizetool.so` in the `bin` folder of the game
 
@@ -88,7 +88,7 @@ The report is saved to `ghostingmod/diagnostics/sourceoptimizetool/sgt-trace-*.t
 
 ### Windows
 
-You need **Visual Studio 2013** with the x86 tools and the [Ghosting Mod: Renewed](https://github.com/prolert/Ghosting-Mod-Renewed) source tree (`sp/src`) with the Source SDK 2013 headers and libraries.
+You need **Visual Studio 2013** with the x86 tools and the [Ghosting Mod: Renewed](https://github.com/HL-HLSR/Ghosting-Mod-Renewed) source tree (`sp/src`) with the Source SDK 2013 headers and libraries.
 
 ```bat
 set "SGT_SDK=C:\path\to\Ghosting-Mod-Renewed\sp\src"
@@ -122,7 +122,7 @@ You need 32-bit GCC (`gcc -m32`) and Ghosting-Mod-Renewed cloned next to this re
 ### The game freezes
 
 - Run `gh_optimize_trace_start 50 1`, reproduce the freeze, then `gh_optimize_trace_stop`
-- Attach the `sgt-trace-*.txt` report to an [issue](https://github.com/prolert/sourceoptimizetool/issues)
+- Attach the `sgt-trace-*.txt` report to an [issue](https://github.com/HL-HLSR/sourceoptimizetool/issues)
 
 ### What is `launcher/injector.cpp`?
 
@@ -130,7 +130,7 @@ You need 32-bit GCC (`gcc -m32`) and Ghosting-Mod-Renewed cloned next to this re
 
 ### I did not find my problem
 
-- Open an issue [here](https://github.com/prolert/sourceoptimizetool/issues) or ask in [Discord](https://discord.com/invite/8Np6brWBuz)
+- Open an issue [here](https://github.com/HL-HLSR/sourceoptimizetool/issues) or ask in [Discord](https://discord.com/invite/8Np6brWBuz)
 
 ## 🗒️Contributing
 
@@ -144,7 +144,7 @@ Half-Life, Half-Life 2, Steam and Source are trademarks of Valve Corporation. Th
 
 ## 🩷Thanks to the contributors
 
-[![Contributors](https://contrib.rocks/image?repo=prolert/sourceoptimizetool)](https://github.com/prolert/sourceoptimizetool/graphs/contributors)
+[![Contributors](https://contrib.rocks/image?repo=HL-HLSR/sourceoptimizetool)](https://github.com/HL-HLSR/sourceoptimizetool/graphs/contributors)
 
 - **Prolert**: the plugin
 - **Kanoyo**: the Linux port

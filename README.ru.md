@@ -1,10 +1,10 @@
 <div align="center">
 
-# ⚡ <a href="https://github.com/prolert/sourceoptimizetool">SourceOptimizeTool</a> 🛠️
+# ⚡ <a href="https://github.com/HL-HLSR/sourceoptimizetool">SourceOptimizeTool</a> 🛠️
 
 **Быстрые сохранения и загрузки для Ghosting Mod: Renewed и профилировщик фризов.**
 
-Плагин для [Ghosting Mod: Renewed](https://github.com/prolert/Ghosting-Mod-Renewed), Windows x86 и Linux.
+Плагин для [Ghosting Mod: Renewed](https://github.com/HL-HLSR/Ghosting-Mod-Renewed), Windows x86 и Linux.
 
 <sub>English: [README.md](README.md)</sub>
 
@@ -39,7 +39,7 @@
 
 ## ⚙️Установка
 
-1. Установи [Ghosting Mod: Renewed](https://github.com/prolert/Ghosting-Mod-Renewed/blob/renewed/README.ru.md). Плагин уже внутри
+1. Установи [Ghosting Mod: Renewed](https://github.com/HL-HLSR/Ghosting-Mod-Renewed/blob/renewed/README.ru.md). Плагин уже внутри
     * Windows: `ghostingmod/bin/sourceoptimizetool.dll`
     * Linux: `sourceoptimizetool.so` в папке `bin` игры
 
@@ -88,7 +88,7 @@
 
 ### Windows
 
-Нужны **Visual Studio 2013** с инструментами x86 и дерево исходников [Ghosting Mod: Renewed](https://github.com/prolert/Ghosting-Mod-Renewed) (`sp/src`) с заголовками и библиотеками Source SDK 2013.
+Нужны **Visual Studio 2013** с инструментами x86 и дерево исходников [Ghosting Mod: Renewed](https://github.com/HL-HLSR/Ghosting-Mod-Renewed) (`sp/src`) с заголовками и библиотеками Source SDK 2013.
 
 ```bat
 set "SGT_SDK=C:\path\to\Ghosting-Mod-Renewed\sp\src"
@@ -122,7 +122,7 @@ build.cmd test
 ### Игра фризит
 
 - Выполни `gh_optimize_trace_start 50 1`, повтори фриз, потом `gh_optimize_trace_stop`
-- Приложи отчёт `sgt-trace-*.txt` к [issue](https://github.com/prolert/sourceoptimizetool/issues)
+- Приложи отчёт `sgt-trace-*.txt` к [issue](https://github.com/HL-HLSR/sourceoptimizetool/issues)
 
 ### Что такое `launcher/injector.cpp`?
 
@@ -130,7 +130,7 @@ build.cmd test
 
 ### Не нашёл свою проблему
 
-- Создай issue [тут](https://github.com/prolert/sourceoptimizetool/issues) или спроси в [Discord](https://discord.com/invite/8Np6brWBuz)
+- Создай issue [тут](https://github.com/HL-HLSR/sourceoptimizetool/issues) или спроси в [Discord](https://discord.com/invite/8Np6brWBuz)
 
 ## 🗒️Как помочь
 
@@ -144,7 +144,7 @@ Half-Life, Half-Life 2, Steam и Source - товарные знаки Valve Corp
 
 ## 🩷Благодарность участникам проекта
 
-[![Contributors](https://contrib.rocks/image?repo=prolert/sourceoptimizetool)](https://github.com/prolert/sourceoptimizetool/graphs/contributors)
+[![Contributors](https://contrib.rocks/image?repo=HL-HLSR/sourceoptimizetool)](https://github.com/HL-HLSR/sourceoptimizetool/graphs/contributors)
 
 - **Prolert**: плагин
 - **Kanoyo**: порт на Linux
